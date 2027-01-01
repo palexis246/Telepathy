@@ -1,0 +1,71 @@
+# Apple Silicon (ARM64) optimized backing services for Telepathy.
+# All ports bind strictly to 127.0.0.1 — never expose DB or cache publicly.
+# Copy ../.env.example to ../.env and set strong credentials before starting.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    platform: linux/arm64
+    container_name: telepathy-postgres
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-telepathy}
+      POSTGRES_USER: ${POSTGRES_USER:-telepathy}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=768MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - wal_level=replica
+      - -c
+      - max_connections=100
+      - -c
+      - synchronous_commit=on
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - telepathy_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-telepathy} -d ${POSTGRES_DB:-telepathy}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    platform: linux/arm64
+    container_name: telepathy-valkey
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    command:
+      - /bin/sh
+      - -c
+      - 'exec valkey-server --requirepass "$$VALKEY_PASSWORD" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru --bind 0.0.0.0'
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli -a \"$$VALKEY_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+
+volumes:
+  telepathy_pgdata:
+    driver: local

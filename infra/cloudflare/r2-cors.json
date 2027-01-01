@@ -1,0 +1,28 @@
+[
+  {
+    "AllowedOrigins": [
+      "https://your-node.your-tailnet.ts.net",
+      "http://127.0.0.1:8765"
+    ],
+    "AllowedMethods": [
+      "GET",
+      "PUT",
+      "HEAD"
+    ],
+    "AllowedHeaders": [
+      "Content-Type",
+      "Content-Length",
+      "Range",
+      "If-Match",
+      "If-None-Match",
+      "x-amz-checksum-sha256"
+    ],
+    "ExposeHeaders": [
+      "ETag",
+      "Content-Length",
+      "Content-Range",
+      "Accept-Ranges"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]
