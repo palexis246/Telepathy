@@ -37,3 +37,4 @@ uuid = { version = "1.16", features = ["v7", "v4"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
+tokio-tungstenite = "0.29"

@@ -314,6 +314,39 @@ pub async fn claim_key_package(
     Ok(Json(kp))
 }
 
+#[derive(Serialize)]
+pub struct GroupSummaryResponse {
+    pub thread_id: String,
+    pub title: String,
+    pub is_group: bool,
+    pub current_epoch: u64,
+    pub member_count: usize,
+    pub members: Vec<String>,
+}
+
+pub async fn list_groups(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<Vec<GroupSummaryResponse>>, (StatusCode, Json<ErrorBody>)> {
+    let groups = state
+        .repo
+        .list_groups_for_user(&auth.user_id)
+        .await
+        .map_err(map_repo_err)?;
+    let out = groups
+        .into_iter()
+        .map(|g| GroupSummaryResponse {
+            thread_id: g.id,
+            title: g.title,
+            is_group: g.is_group,
+            current_epoch: g.current_epoch,
+            member_count: g.members.len(),
+            members: g.members,
+        })
+        .collect();
+    Ok(Json(out))
+}
+
 #[derive(Deserialize)]
 pub struct CreateGroupRequest {
     pub title: String,

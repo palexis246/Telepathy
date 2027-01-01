@@ -79,6 +79,8 @@ pub trait ServerRepo: Send + Sync {
         member_ids: &[String],
     ) -> Result<GroupRecord, RepoError>;
 
+    async fn list_groups_for_user(&self, user_id: &str) -> Result<Vec<GroupRecord>, RepoError>;
+
     async fn is_group_member(&self, group_id: &str, user_id: &str) -> Result<bool, RepoError>;
 
     async fn submit_commit(
@@ -250,6 +252,18 @@ impl ServerRepo for InMemoryServerRepo {
         };
         s.groups.insert(group_id.to_owned(), rec.clone());
         Ok(rec)
+    }
+
+    async fn list_groups_for_user(&self, user_id: &str) -> Result<Vec<GroupRecord>, RepoError> {
+        let s = self.state.lock().unwrap();
+        let mut out: Vec<GroupRecord> = s
+            .groups
+            .values()
+            .filter(|g| g.members.iter().any(|m| m == user_id))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
     }
 
     async fn is_group_member(&self, group_id: &str, user_id: &str) -> Result<bool, RepoError> {
@@ -722,6 +736,40 @@ impl ServerRepo for PostgresServerRepo {
             current_epoch: 0,
             members,
         })
+    }
+
+    async fn list_groups_for_user(&self, user_id: &str) -> Result<Vec<GroupRecord>, RepoError> {
+        let rows = sqlx::query(
+            "SELECT g.id, g.title, g.is_group, g.current_epoch \
+             FROM mls_groups g \
+             JOIN mls_group_members m ON m.group_id = g.id \
+             WHERE m.user_id = $1 \
+             ORDER BY g.created_at_ms DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepoError::Database(e.to_string()))?;
+
+        let mut groups = Vec::with_capacity(rows.len());
+        for r in rows {
+            let gid: String = r.get("id");
+            let member_rows =
+                sqlx::query("SELECT user_id FROM mls_group_members WHERE group_id = $1")
+                    .bind(&gid)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| RepoError::Database(e.to_string()))?;
+            let members: Vec<String> = member_rows.into_iter().map(|mr| mr.get("user_id")).collect();
+            groups.push(GroupRecord {
+                id: gid,
+                title: r.get("title"),
+                is_group: r.get("is_group"),
+                current_epoch: r.get::<i64, _>("current_epoch") as u64,
+                members,
+            });
+        }
+        Ok(groups)
     }
 
     async fn is_group_member(&self, group_id: &str, user_id: &str) -> Result<bool, RepoError> {

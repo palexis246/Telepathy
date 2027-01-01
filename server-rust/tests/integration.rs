@@ -191,6 +191,15 @@ async fn end_to_end_auth_entitlements_mls_r2_and_rtc_flow() {
     assert_eq!(status, StatusCode::CREATED);
     let group_id = grp["thread_id"].as_str().unwrap().to_owned();
 
+    // Bob discovers his membership via GET /v1/mls/groups
+    let (status, bob_groups) =
+        send_json(&app, "GET", "/v1/mls/groups", Some(&bob_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let bob_group_list = bob_groups.as_array().unwrap();
+    assert_eq!(bob_group_list.len(), 1);
+    assert_eq!(bob_group_list[0]["thread_id"], group_id);
+    assert_eq!(bob_group_list[0]["member_count"], 2);
+
     // Commit epoch 0 -> 1 succeeds; stale commit epoch 0 returns 409 CONFLICT
     let (status, commit_ok) = send_json(
         &app,
@@ -315,4 +324,141 @@ async fn end_to_end_auth_entitlements_mls_r2_and_rtc_flow() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(call["sframe_mls_epoch"], 1);
     assert!(!call["ice_servers"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn live_websocket_delivers_encrypted_envelopes_and_call_invites() {
+    use futures_util::StreamExt;
+    use telepathy_protocol::SignalingFrame;
+
+    let seed_b64 = B64.encode([0x88u8; 32]);
+    let state = AppState::new(test_config(seed_b64), Arc::new(InMemoryServerRepo::default()));
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let alice: Value = client
+        .post(format!("{base}/v1/auth/register"))
+        .json(&json!({
+            "username": "alice_ws",
+            "display_name": "Alice",
+            "password": "password1234",
+            "invite_code": "FAMILY-2027"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_tok = alice["access_token"].as_str().unwrap().to_owned();
+
+    let bob: Value = client
+        .post(format!("{base}/v1/auth/register"))
+        .json(&json!({
+            "username": "bob_ws",
+            "display_name": "Bob",
+            "password": "password5678",
+            "invite_code": "FAMILY-2027"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob["user_id"].as_str().unwrap().to_owned();
+    let bob_tok = bob["access_token"].as_str().unwrap().to_owned();
+
+    let grp: Value = client
+        .post(format!("{base}/v1/mls/groups"))
+        .bearer_auth(&alice_tok)
+        .json(&json!({
+            "title": "Live WS Group",
+            "is_group": true,
+            "member_ids": [bob_id]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let group_id = grp["thread_id"].as_str().unwrap().to_owned();
+
+    // Connect Bob to /v1/ws
+    let ws_url = format!("ws://{addr}/v1/ws?token={bob_tok}");
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    // Alice submits encrypted message over HTTP -> Bob receives it over WS
+    let resp = client
+        .post(format!("{base}/v1/mls/groups/{group_id}/messages"))
+        .bearer_auth(&alice_tok)
+        .json(&json!({
+            "message_id": "msg_ws_live_1",
+            "mls_epoch": 1,
+            "kind": "application",
+            "ciphertext_b64": "VFBWMV9MSVZFX1dT"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let first_ws = tokio::time::timeout(std::time::Duration::from_secs(3), ws_stream.next())
+        .await
+        .expect("WS message timeout")
+        .unwrap()
+        .unwrap();
+    let frame: SignalingFrame = serde_json::from_str(first_ws.to_text().unwrap()).unwrap();
+    match frame {
+        SignalingFrame::Envelope(env) => {
+            assert_eq!(env.message_id, "msg_ws_live_1");
+            assert_eq!(env.ciphertext_b64, "VFBWMV9MSVZFX1dT");
+        }
+        other => panic!("expected Envelope, got {other:?}"),
+    }
+
+    // Alice starts E2EE video call -> Bob receives CallInvite live over WS
+    let call_resp = client
+        .post(format!("{base}/v1/rtc/calls"))
+        .bearer_auth(&alice_tok)
+        .json(&json!({
+            "thread_id": group_id,
+            "with_video": true,
+            "mls_epoch": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(call_resp.status(), reqwest::StatusCode::OK);
+
+    let second_ws = tokio::time::timeout(std::time::Duration::from_secs(3), ws_stream.next())
+        .await
+        .expect("WS call invite timeout")
+        .unwrap()
+        .unwrap();
+    let call_frame: SignalingFrame = serde_json::from_str(second_ws.to_text().unwrap()).unwrap();
+    match call_frame {
+        SignalingFrame::CallInvite {
+            thread_id,
+            with_video,
+            mls_epoch,
+            ..
+        } => {
+            assert_eq!(thread_id, group_id);
+            assert!(with_video);
+            assert_eq!(mls_epoch, 1);
+        }
+        other => panic!("expected CallInvite, got {other:?}"),
+    }
+
+    server_task.abort();
 }

@@ -73,7 +73,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/mls/key-packages/{user_id}",
             get(routes::claim_key_package),
         )
-        .route("/v1/mls/groups", post(routes::create_group))
+        .route("/v1/mls/groups", get(routes::list_groups).post(routes::create_group))
         .route(
             "/v1/mls/groups/{group_id}/commits",
             post(routes::submit_commit),

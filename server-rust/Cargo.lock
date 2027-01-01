@@ -2038,6 +2038,7 @@ dependencies = [
  "telepathy-protocol",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-http",
  "tracing",
