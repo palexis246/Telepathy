@@ -274,7 +274,7 @@ async fn end_to_end_auth_entitlements_mls_r2_and_rtc_flow() {
     let batch: SyncBatch = serde_json::from_value(sync_val).unwrap();
     assert_eq!(batch.envelopes.len(), 3); // commit + welcome + application msg
 
-    // 6. Cloudflare R2 presigned upload & download (zero server disk usage)
+    // 6. Direct encrypted object storage presigned upload & download (zero server disk usage)
     let (status, up) = send_json(
         &app,
         "POST",
@@ -284,7 +284,7 @@ async fn end_to_end_auth_entitlements_mls_r2_and_rtc_flow() {
             "thread_id": group_id,
             "content_length": 1048576,
             "content_type": "application/octet-stream",
-            "sha256_hex": "deadbeef"
+            "sha256_hex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         })),
     )
     .await;
@@ -393,9 +393,25 @@ async fn live_websocket_delivers_encrypted_envelopes_and_call_invites() {
         .unwrap();
     let group_id = grp["thread_id"].as_str().unwrap().to_owned();
 
-    // Connect Bob to /v1/ws
-    let ws_url = format!("ws://{addr}/v1/ws?token={bob_tok}");
+    // Request short-lived single-use WS ticket (JWT never placed in query string)
+    let ticket_resp: Value = client
+        .post(format!("{base}/v1/ws/ticket"))
+        .bearer_auth(&bob_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_ticket = ticket_resp["ticket"].as_str().unwrap().to_owned();
+
+    // Connect Bob to /v1/ws with one-time ticket
+    let ws_url = format!("ws://{addr}/v1/ws?ticket={bob_ticket}");
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    // Replaying the same one-time ticket must be rejected (401 Unauthorized)
+    let replay_attempt = tokio_tungstenite::connect_async(&ws_url).await;
+    assert!(replay_attempt.is_err(), "one-time WS ticket must reject replay");
 
     // Alice submits encrypted message over HTTP -> Bob receives it over WS
     let resp = client
@@ -461,4 +477,53 @@ async fn live_websocket_delivers_encrypted_envelopes_and_call_invites() {
     }
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn security_headers_alg_none_rejection_and_rate_limiting() {
+    let seed_b64 = B64.encode([0x99u8; 32]);
+    let state = AppState::new(test_config(seed_b64), Arc::new(InMemoryServerRepo::default()));
+    let app = build_router(state);
+
+    // 1. Security headers present on every response
+    let req = Request::builder().method("GET").uri("/healthz").body(Body::empty()).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert!(resp.headers().contains_key("strict-transport-security"));
+    assert!(resp.headers().contains_key("content-security-policy"));
+
+    // 2. Forged alg:none JWT is strictly rejected
+    let forged = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1c3JfMSIsInVzZXJuYW1lIjoiYWRtaW4iLCJkZXZpY2VfaWQiOiJkMSIsImV4cCI6OTk5OTk5OTk5OX0.";
+    let (status, _) = send_json(&app, "GET", "/v1/entitlements/me", Some(forged), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 3. Brute-force login triggers 429 Too Many Requests after 10 attempts
+    for i in 0..10 {
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/v1/auth/login",
+            None,
+            Some(json!({
+                "username": "nonexistent",
+                "password": format!("wrongpass{i}")
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (throttled, _) = send_json(
+        &app,
+        "POST",
+        "/v1/auth/login",
+        None,
+        Some(json!({
+            "username": "nonexistent",
+            "password": "wrongpass11"
+        })),
+    )
+    .await;
+    assert_eq!(throttled, StatusCode::TOO_MANY_REQUESTS);
 }

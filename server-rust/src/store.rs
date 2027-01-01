@@ -1,4 +1,4 @@
-//! Backend repository abstraction supporting PostgreSQL 17 (production Mac mini)
+//! Backend repository abstraction supporting PostgreSQL 17 (production)
 //! and an in-memory store (deterministic integration tests & local rapid dev).
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -475,7 +475,7 @@ impl ServerRepo for InMemoryServerRepo {
 }
 
 // =============================================================================
-// PostgreSQL 17 Production Repository (Apple Silicon Mac mini)
+// PostgreSQL 17 Production Repository
 // =============================================================================
 
 pub struct PostgresServerRepo {

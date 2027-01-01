@@ -2,7 +2,7 @@
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::Utc;
@@ -19,19 +19,83 @@ use telepathy_protocol::{
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{AuthUser, SessionClaims, hash_password, issue_token, verify_password, verify_token};
+use crate::auth::{
+    AuthUser, SessionClaims, constant_time_str_eq, dummy_password_verify, hash_password,
+    issue_token, verify_password,
+};
 use crate::r2::{PresignMethod, presign_r2_url};
+use crate::security::{
+    validate_display_name, validate_password, validate_sha256_hex, validate_username,
+};
 use crate::store::{RepoError, UserRecord};
 
 fn map_repo_err(err: RepoError) -> (StatusCode, Json<ErrorBody>) {
-    let status = match &err {
-        RepoError::AlreadyExists(_) => StatusCode::CONFLICT,
-        RepoError::NotFound(_) => StatusCode::NOT_FOUND,
-        RepoError::Forbidden(_) => StatusCode::FORBIDDEN,
-        RepoError::EpochConflict { .. } => StatusCode::CONFLICT,
-        RepoError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (status, Json(ErrorBody { error: err.to_string() }))
+    match &err {
+        RepoError::AlreadyExists(_) => (
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                error: "resource already exists".into(),
+            }),
+        ),
+        RepoError::NotFound(_) => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody {
+                error: "resource not found".into(),
+            }),
+        ),
+        RepoError::Forbidden(_) => (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "access denied".into(),
+            }),
+        ),
+        RepoError::EpochConflict { .. } => (
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                error: "epoch conflict".into(),
+            }),
+        ),
+        RepoError::Database(detail) => {
+            tracing::error!(error = %detail, "database error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: "internal server error".into(),
+                }),
+            )
+        }
+    }
+}
+
+fn rate_limit_key(headers: &HeaderMap, fallback: &str) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn check_rate(
+    state: &AppState,
+    namespace: &str,
+    key: &str,
+    limit: u32,
+    window_secs: i64,
+) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    state
+        .rate_limiter
+        .check(namespace, key, limit, window_secs)
+        .map_err(|retry| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ErrorBody {
+                    error: format!("rate limit exceeded; retry in {retry}s"),
+                }),
+            )
+        })
 }
 
 #[derive(Serialize)]
@@ -42,16 +106,11 @@ pub struct ErrorBody {
 #[derive(Serialize)]
 pub struct HealthResponse {
     pub status: &'static str,
-    pub instance_mode: telepathy_protocol::InstanceMode,
-    pub rtc_provider: telepathy_protocol::RtcProviderKind,
 }
 
-pub async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok",
-        instance_mode: state.config.instance_mode,
-        rtc_provider: state.rtc.kind(),
-    })
+pub async fn healthz() -> Json<HealthResponse> {
+    // Minimal surface: expose only liveness status without leaking internal topology.
+    Json(HealthResponse { status: "ok" })
 }
 
 // -----------------------------------------------------------------------------
@@ -85,27 +144,46 @@ pub struct AuthResponse {
 
 pub async fn register(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<AuthResponse>), (StatusCode, Json<ErrorBody>)> {
+    let client_key = rate_limit_key(&headers, "register");
+    check_rate(&state, "auth_register", &client_key, 10, 60)?;
+
     if state.config.invite_only_registration {
         let expected = state.config.initial_invite_code.as_deref().unwrap_or("");
         let provided = req.invite_code.as_deref().unwrap_or("");
-        if expected.is_empty() || provided != expected {
+        if expected.is_empty() || !constant_time_str_eq(provided, expected) {
             return Err((
                 StatusCode::FORBIDDEN,
                 Json(ErrorBody {
-                    error: "invalid or missing invite code".into(),
+                    error: "registration denied".into(),
                 }),
             ));
         }
     }
 
-    let username = req.username.trim().to_lowercase();
-    if username.len() < 3 || req.password.len() < 8 {
+    let Some(username) = validate_username(&req.username) else {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorBody {
-                error: "username (>=3 chars) and password (>=8 chars) required".into(),
+                error: "invalid username format".into(),
+            }),
+        ));
+    };
+    let Some(display_name) = validate_display_name(&req.display_name) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "invalid display name".into(),
+            }),
+        ));
+    };
+    if !validate_password(&req.password) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "password must be 8 to 128 characters".into(),
             }),
         ));
     }
@@ -113,17 +191,17 @@ pub async fn register(
     let user_id = format!("usr_{}", Uuid::now_v7().simple());
     let device_id = req
         .device_id
-        .filter(|d| !d.trim().is_empty())
+        .filter(|d| !d.trim().is_empty() && d.len() <= 64)
         .unwrap_or_else(|| format!("dev_{}", Uuid::now_v7().simple()));
 
     let user = UserRecord {
         id: user_id.clone(),
         username: username.clone(),
-        display_name: req.display_name.trim().to_owned(),
+        display_name: display_name.clone(),
         password_hash: hash_password(&req.password),
         tier: EntitlementTier::Community,
     };
-    state.repo.create_user(user.clone()).await.map_err(map_repo_err)?;
+    state.repo.create_user(user).await.map_err(map_repo_err)?;
 
     let claims = SessionClaims {
         sub: user_id.clone(),
@@ -131,10 +209,12 @@ pub async fn register(
         device_id: device_id.clone(),
         exp: Utc::now().timestamp() + 86_400 * 30,
     };
-    let access_token = issue_token(&claims, &state.config.jwt_signing_secret).map_err(|e| {
+    let access_token = issue_token(&claims, &state.config.jwt_signing_secret).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorBody { error: e }),
+            Json(ErrorBody {
+                error: "internal server error".into(),
+            }),
         )
     })?;
 
@@ -143,7 +223,7 @@ pub async fn register(
         Json(AuthResponse {
             user_id,
             username,
-            display_name: user.display_name,
+            display_name,
             device_id,
             access_token,
         }),
@@ -152,21 +232,29 @@ pub async fn register(
 
 pub async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<AuthResponse>, (StatusCode, Json<ErrorBody>)> {
-    let user = state
+    let client_key = rate_limit_key(&headers, &req.username.trim().to_lowercase());
+    check_rate(&state, "auth_login", &client_key, 10, 60)?;
+
+    let user = match state
         .repo
         .find_user_by_username(&req.username)
         .await
         .map_err(map_repo_err)?
-        .ok_or_else(|| {
-            (
+    {
+        Some(u) => u,
+        None => {
+            dummy_password_verify(&req.password);
+            return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorBody {
                     error: "invalid credentials".into(),
                 }),
-            )
-        })?;
+            ));
+        }
+    };
 
     if !verify_password(&req.password, &user.password_hash) {
         return Err((
@@ -179,7 +267,7 @@ pub async fn login(
 
     let device_id = req
         .device_id
-        .filter(|d| !d.trim().is_empty())
+        .filter(|d| !d.trim().is_empty() && d.len() <= 64)
         .unwrap_or_else(|| format!("dev_{}", Uuid::now_v7().simple()));
     let claims = SessionClaims {
         sub: user.id.clone(),
@@ -187,10 +275,12 @@ pub async fn login(
         device_id: device_id.clone(),
         exp: Utc::now().timestamp() + 86_400 * 30,
     };
-    let access_token = issue_token(&claims, &state.config.jwt_signing_secret).map_err(|e| {
+    let access_token = issue_token(&claims, &state.config.jwt_signing_secret).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorBody { error: e }),
+            Json(ErrorBody {
+                error: "internal server error".into(),
+            }),
         )
     })?;
 
@@ -220,7 +310,7 @@ pub async fn get_my_entitlements(
             (
                 StatusCode::NOT_FOUND,
                 Json(ErrorBody {
-                    error: "user not found".into(),
+                    error: "resource not found".into(),
                 }),
             )
         })?;
@@ -236,11 +326,11 @@ pub async fn get_my_entitlements(
         expires_at_ms: now_ms + state.config.entitlement_token_ttl_secs * 1000,
     };
     let signed = sign_entitlement(claims, &state.config.entitlement_signing_private_key_b64)
-        .map_err(|e| {
+        .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
-                    error: e.to_string(),
+                    error: "internal server error".into(),
                 }),
             )
         })?;
@@ -293,6 +383,17 @@ pub async fn upload_key_packages(
     auth: AuthUser,
     Json(req): Json<UploadKeyPackagesRequest>,
 ) -> Result<Json<UploadKeyPackagesResponse>, (StatusCode, Json<ErrorBody>)> {
+    if req.key_packages_b64.is_empty()
+        || req.key_packages_b64.len() > 100
+        || req.key_packages_b64.iter().any(|kp| kp.len() > 16_384)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "invalid key package batch".into(),
+            }),
+        ));
+    }
     let stored = state
         .repo
         .upload_key_packages(&auth.user_id, &req.device_id, &req.key_packages_b64)
@@ -303,9 +404,10 @@ pub async fn upload_key_packages(
 
 pub async fn claim_key_package(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(target_user_id): Path<String>,
 ) -> Result<Json<ClaimKeyPackageResponse>, (StatusCode, Json<ErrorBody>)> {
+    check_rate(&state, "mls_claim_kp", &auth.user_id, 60, 60)?;
     let kp = state
         .repo
         .claim_key_package(&target_user_id)
@@ -367,12 +469,21 @@ pub async fn create_group(
     auth: AuthUser,
     Json(req): Json<CreateGroupRequest>,
 ) -> Result<(StatusCode, Json<CreateGroupResponse>), (StatusCode, Json<ErrorBody>)> {
+    let trimmed = req.title.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 100 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "invalid group title".into(),
+            }),
+        ));
+    }
     let group_id = format!("grp_{}", Uuid::now_v7().simple());
     let rec = state
         .repo
         .create_group(
             &group_id,
-            req.title.trim(),
+            trimmed,
             req.is_group,
             &auth.user_id,
             &req.member_ids,
@@ -460,7 +571,7 @@ pub async fn sync_inbox(
 }
 
 // -----------------------------------------------------------------------------
-// Cloudflare R2 Direct Encrypted Media Presigning (Zero Mac mini Disk Usage)
+// Direct Encrypted Object Storage Presigning (Zero Server Disk Media)
 // -----------------------------------------------------------------------------
 
 pub async fn presign_upload(
@@ -468,6 +579,27 @@ pub async fn presign_upload(
     auth: AuthUser,
     Json(req): Json<PresignUploadRequest>,
 ) -> Result<Json<PresignUploadResponse>, (StatusCode, Json<ErrorBody>)> {
+    check_rate(&state, "presign_up", &auth.user_id, 60, 60)?;
+
+    if req.content_length == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "empty object rejected".into(),
+            }),
+        ));
+    }
+    if let Some(hash) = &req.sha256_hex {
+        if !validate_sha256_hex(hash) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: "invalid sha256 digest".into(),
+                }),
+            ));
+        }
+    }
+
     let user = state
         .repo
         .find_user_by_id(&auth.user_id)
@@ -477,7 +609,7 @@ pub async fn presign_upload(
             (
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorBody {
-                    error: "user not found".into(),
+                    error: "unauthorized".into(),
                 }),
             )
         })?;
@@ -489,10 +621,7 @@ pub async fn presign_upload(
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(ErrorBody {
-                error: format!(
-                    "object size {} exceeds allowed quota",
-                    req.content_length
-                ),
+                error: "object exceeds allowed quota".into(),
             }),
         ));
     }
@@ -514,11 +643,11 @@ pub async fn presign_upload(
     let now = Utc::now();
     let ttl = state.config.r2.presign_upload_ttl_secs;
     let upload_url = presign_r2_url(&state.config.r2, PresignMethod::Put, &object_key, ttl, now)
-        .map_err(|e| {
+        .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
-                    error: e.to_string(),
+                    error: "presign failed".into(),
                 }),
             )
         })?;
@@ -536,6 +665,8 @@ pub async fn presign_download(
     auth: AuthUser,
     Json(req): Json<PresignDownloadRequest>,
 ) -> Result<Json<PresignDownloadResponse>, (StatusCode, Json<ErrorBody>)> {
+    check_rate(&state, "presign_dl", &auth.user_id, 120, 60)?;
+
     state
         .repo
         .verify_media_access(&req.object_key, &req.thread_id, &auth.user_id)
@@ -546,11 +677,11 @@ pub async fn presign_download(
     let ttl = state.config.r2.presign_download_ttl_secs;
     let download_url =
         presign_r2_url(&state.config.r2, PresignMethod::Get, &req.object_key, ttl, now).map_err(
-            |e| {
+            |_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorBody {
-                        error: e.to_string(),
+                        error: "presign failed".into(),
                     }),
                 )
             },
@@ -581,7 +712,7 @@ pub async fn create_call(
         return Err((
             StatusCode::FORBIDDEN,
             Json(ErrorBody {
-                error: "not a group member".into(),
+                error: "access denied".into(),
             }),
         ));
     }
@@ -591,11 +722,11 @@ pub async fn create_call(
         .rtc
         .issue_credentials(&call_id, &req.thread_id, &auth.user_id, req.mls_epoch)
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             (
                 StatusCode::BAD_GATEWAY,
                 Json(ErrorBody {
-                    error: e.to_string(),
+                    error: "rtc signaling unavailable".into(),
                 }),
             )
         })?;
@@ -632,7 +763,7 @@ pub async fn join_call(
         return Err((
             StatusCode::FORBIDDEN,
             Json(ErrorBody {
-                error: "not a group member".into(),
+                error: "access denied".into(),
             }),
         ));
     }
@@ -641,11 +772,11 @@ pub async fn join_call(
         .rtc
         .issue_credentials(&call_id, &req.thread_id, &auth.user_id, req.mls_epoch)
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             (
                 StatusCode::BAD_GATEWAY,
                 Json(ErrorBody {
-                    error: e.to_string(),
+                    error: "rtc signaling unavailable".into(),
                 }),
             )
         })?;
@@ -654,12 +785,30 @@ pub async fn join_call(
 }
 
 // -----------------------------------------------------------------------------
-// WebSocket Hub (/v1/ws)
+// WebSocket Hub (/v1/ws/ticket + /v1/ws)
 // -----------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct WsTicketResponse {
+    pub ticket: String,
+    pub expires_in_secs: u64,
+}
+
+pub async fn issue_ws_ticket(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<WsTicketResponse>, (StatusCode, Json<ErrorBody>)> {
+    check_rate(&state, "ws_ticket", &auth.user_id, 30, 60)?;
+    let ticket = state.ws_tickets.issue(auth.user_id, 30);
+    Ok(Json(WsTicketResponse {
+        ticket,
+        expires_in_secs: 30,
+    }))
+}
 
 #[derive(Deserialize)]
 pub struct WsAuthQuery {
-    pub token: Option<String>,
+    pub ticket: Option<String>,
 }
 
 pub async fn ws_handler(
@@ -667,34 +816,39 @@ pub async fn ws_handler(
     State(state): State<AppState>,
     Query(q): Query<WsAuthQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
-    let token = q
-        .token
+    let ticket = q
+        .ticket
         .as_deref()
-        .ok_or((StatusCode::UNAUTHORIZED, "missing ws token"))?;
-    let claims = verify_token(token, &state.config.jwt_signing_secret)
-        .ok_or((StatusCode::UNAUTHORIZED, "invalid ws token"))?;
+        .ok_or((StatusCode::UNAUTHORIZED, "missing ws ticket"))?;
+    let user_id = state
+        .ws_tickets
+        .consume(ticket)
+        .ok_or((StatusCode::UNAUTHORIZED, "invalid or expired ws ticket"))?;
 
-    Ok(ws.on_upgrade(move |socket| handle_ws_connection(socket, state, claims.sub)))
+    Ok(ws.on_upgrade(move |socket| handle_ws_connection(socket, state, user_id)))
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: AppState, user_id: String) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.ws_tx.subscribe();
-    let repo = state.repo.clone();
+    let repo_out = state.repo.clone();
+    let out_user_id = user_id.clone();
 
     let send_task = tokio::spawn(async move {
         while let Ok(frame) = rx.recv().await {
             let allow = match &frame {
-                SignalingFrame::Envelope(env) => repo
-                    .is_group_member(&env.thread_id, &user_id)
+                SignalingFrame::Envelope(env) => repo_out
+                    .is_group_member(&env.thread_id, &out_user_id)
                     .await
                     .unwrap_or(false),
                 SignalingFrame::CallInvite { thread_id, .. }
-                | SignalingFrame::Typing { thread_id, .. } => repo
-                    .is_group_member(thread_id, &user_id)
+                | SignalingFrame::Typing { thread_id, .. } => repo_out
+                    .is_group_member(thread_id, &out_user_id)
                     .await
                     .unwrap_or(false),
-                SignalingFrame::WebRtcSignal { target_user_id, .. } => target_user_id == &user_id,
+                SignalingFrame::WebRtcSignal { target_user_id, .. } => {
+                    target_user_id == &out_user_id
+                }
                 SignalingFrame::Heartbeat { .. } => true,
             };
             if allow {
@@ -708,16 +862,50 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, user_id: Strin
     });
 
     let tx = state.ws_tx.clone();
+    let repo_in = state.repo.clone();
     while let Some(Ok(msg)) = receiver.next().await {
         if let WsMessage::Text(text) = msg {
+            // Bound inbound frame size to prevent memory abuse
+            if text.len() > 64 * 1024 {
+                continue;
+            }
             if let Ok(frame) = serde_json::from_str::<SignalingFrame>(&text) {
                 match frame {
-                    SignalingFrame::Typing { .. }
-                    | SignalingFrame::WebRtcSignal { .. }
-                    | SignalingFrame::Heartbeat { .. } => {
-                        let _ = tx.send(frame);
+                    // Enforce authenticated sender identity + group membership on all client frames
+                    SignalingFrame::Typing {
+                        thread_id,
+                        is_typing,
+                        ..
+                    } => {
+                        if repo_in
+                            .is_group_member(&thread_id, &user_id)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            let _ = tx.send(SignalingFrame::Typing {
+                                thread_id,
+                                user_id: user_id.clone(),
+                                is_typing,
+                            });
+                        }
                     }
-                    _ => {}
+                    SignalingFrame::WebRtcSignal {
+                        call_id,
+                        target_user_id,
+                        payload_b64,
+                    } => {
+                        if payload_b64.len() <= 32_768 {
+                            let _ = tx.send(SignalingFrame::WebRtcSignal {
+                                call_id,
+                                target_user_id,
+                                payload_b64,
+                            });
+                        }
+                    }
+                    SignalingFrame::Heartbeat { ts_ms } => {
+                        let _ = tx.send(SignalingFrame::Heartbeat { ts_ms });
+                    }
+                    SignalingFrame::Envelope(_) | SignalingFrame::CallInvite { .. } => {}
                 }
             }
         }

@@ -1,4 +1,4 @@
--- Telepathy PostgreSQL 17 Schema (Apple Silicon Mac mini deployment)
+-- Telepathy PostgreSQL 17 Schema (self-hosted deployment)
 -- Stores ONLY accounts, public MLS KeyPackages, monotonic encrypted ciphertext envelopes,
 -- and opaque Cloudflare R2 object pointers. Zero plaintext messages or media files.
 

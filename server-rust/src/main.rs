@@ -1,4 +1,4 @@
-//! Telepathy server binary designed for Apple Silicon Mac mini behind Tailscale Funnel.
+//! Telepathy self-hosted signaling and MLS Delivery Service binary.
 
 use std::sync::Arc;
 

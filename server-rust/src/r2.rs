@@ -1,7 +1,7 @@
 //! Pure-Rust AWS S3 Signature Version 4 (SigV4) presigned URL generator for Cloudflare R2.
 //!
 //! Ensures clients upload and stream encrypted media chunks directly to/from R2
-//! with zero disk storage or bandwidth proxying on the Mac mini host.
+//! with zero disk storage or bandwidth proxying on the backend host.
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};

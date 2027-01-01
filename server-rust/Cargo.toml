@@ -7,6 +7,7 @@ repository = "https://github.com/palexis246/Telepathy"
 authors = ["Piero Tupone <98875360+palexis246@users.noreply.github.com>"]
 
 [dependencies]
+argon2 = "0.5"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
@@ -24,6 +25,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros"] }
+subtle = "2"
 telepathy-entitlements = { path = "../core-rust/crates/telepathy-entitlements" }
 telepathy-protocol = { path = "../core-rust/crates/telepathy-protocol" }
 thiserror = "2.0"

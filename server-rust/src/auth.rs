@@ -1,5 +1,9 @@
-//! Authentication, password hashing, and HMAC-SHA256 bearer token issuance/verification.
+//! Authentication, Argon2id password hashing, constant-time secret verification,
+//! and strict HS256 JWT bearer token issuance/verification.
 
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
 use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
@@ -8,13 +12,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
+
+const EXPECTED_JWT_HEADER_B64: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionClaims {
@@ -32,55 +38,46 @@ pub struct AuthUser {
     pub device_id: String,
 }
 
-/// Salted iterated SHA-256 password hash (`v1$<salt_hex>$<hash_hex>`).
+fn argon2_instance() -> Argon2<'static> {
+    // OWASP-aligned Argon2id parameters balanced for responsive self-hosted nodes
+    // (19 MiB memory, 2 iterations, 1 lane; light enough for unit tests while memory-hard).
+    let params = Params::new(19 * 1024, 2, 1, Some(32)).expect("valid Argon2id params");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+}
+
+/// Hashes a password with Argon2id and a CSPRNG salt.
 pub fn hash_password(password: &str) -> String {
-    let mut salt = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
-    let derived = derive_password_digest(&salt, password.as_bytes());
-    format!("v1${}${}", hex::encode(salt), hex::encode(derived))
+    let salt = SaltString::generate(&mut OsRng);
+    argon2_instance()
+        .hash_password(password.as_bytes(), &salt)
+        .expect("Argon2id hashing must succeed")
+        .to_string()
 }
 
+/// Constant-time Argon2id password verification.
 pub fn verify_password(password: &str, stored: &str) -> bool {
-    let parts: Vec<&str> = stored.split('$').collect();
-    if parts.len() != 3 || parts[0] != "v1" {
-        return false;
-    }
-    let Ok(salt) = hex::decode(parts[1]) else {
+    let Ok(parsed) = PasswordHash::new(stored) else {
         return false;
     };
-    let Ok(expected) = hex::decode(parts[2]) else {
-        return false;
-    };
-    let actual = derive_password_digest(&salt, password.as_bytes());
-    constant_time_eq(&actual, &expected)
+    argon2_instance()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
 }
 
-fn derive_password_digest(salt: &[u8], password: &[u8]) -> [u8; 32] {
-    let mut state = [0u8; 32];
-    let mut h = Sha256::new();
-    h.update(b"telepathy-pw-v1");
-    h.update(salt);
-    h.update(password);
-    state.copy_from_slice(&h.finalize());
-    for i in 0u32..10_000 {
-        let mut round = Sha256::new();
-        round.update(state);
-        round.update(salt);
-        round.update(i.to_be_bytes());
-        state.copy_from_slice(&round.finalize());
+/// Runs a dummy Argon2id check when a username does not exist to prevent timing-based
+/// account enumeration.
+pub fn dummy_password_verify(password: &str) {
+    let dummy_salt = SaltString::encode_b64(&[0x42u8; 16]).expect("valid salt");
+    if let Ok(dummy_hash) = argon2_instance().hash_password(b"anti-enumeration-dummy", &dummy_salt) {
+        let _ = argon2_instance().verify_password(password.as_bytes(), &dummy_hash);
     }
-    state
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+/// Constant-time string comparison via SHA-256 digest equality so secret length never leaks.
+pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    da.as_slice().ct_eq(db.as_slice()).into()
 }
 
 pub fn issue_token(claims: &SessionClaims, secret: &str) -> Result<String, String> {
@@ -100,13 +97,18 @@ pub fn verify_token(token: &str, secret: &str) -> Option<SessionClaims> {
     if parts.len() != 3 {
         return None;
     }
+    // Enforce strict algorithm pinning (reject `alg: none` or header substitution)
+    if !bool::from(parts[0].as_bytes().ct_eq(EXPECTED_JWT_HEADER_B64.as_bytes())) {
+        return None;
+    }
+
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let provided_sig = B64URL.decode(parts[2]).ok()?;
 
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
     mac.update(signing_input.as_bytes());
     let expected_sig = mac.finalize().into_bytes();
-    if !constant_time_eq(&provided_sig, &expected_sig) {
+    if !bool::from(provided_sig.as_slice().ct_eq(expected_sig.as_slice())) {
         return None;
     }
 
