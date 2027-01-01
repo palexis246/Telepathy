@@ -4,6 +4,7 @@
 //! - Single-object encrypted fragmented MP4 (fMP4) streaming pipeline (`media`)
 //! - Human-verifiable safety numbers (`safety_number`)
 
+pub mod envelope;
 pub mod media;
 #[cfg(feature = "mls-native")]
 pub mod mls;
