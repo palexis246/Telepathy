@@ -61,6 +61,12 @@ const MASTER_KEY_SECRET_NAME: &str = "telepathy.db.master_key";
 #[cfg(not(target_arch = "wasm32"))]
 const AUTH_TOKEN_SECRET_NAME: &str = "telepathy.auth.token";
 
+const DEMO_THREAD_IDS: [&str; 4] = ["thr_home", "thr_friends", "thr_direct", "thr_notes"];
+
+fn is_demo_thread(id: &str) -> bool {
+    DEMO_THREAD_IDS.contains(&id)
+}
+
 exact_app::export!(
     TelepathyApp:
     appStatus,
@@ -617,7 +623,7 @@ impl TelepathyApp {
         let mut encrypted_blobs = HashMap::new();
         let mut known_manifests = HashMap::new();
         let existing_threads = store.list_threads().map_err(|e| err("E_DB", e.to_string()))?;
-        if existing_threads.is_empty() {
+        if existing_threads.is_empty() && saved_auth.is_none() {
             seed_initial_data(
                 &store,
                 &safety_number,
@@ -661,13 +667,18 @@ impl TelepathyApp {
             ),
         };
 
+        let reconnect_auth = saved_auth.clone();
         let sync = SyncEngine::new(store, local_uid, local_name, device_tag);
         let runtime = RuntimeState {
             sync,
             offline_mode: false,
             server_url,
             auth: saved_auth,
-            connection_label: "Online".into(),
+            connection_label: if reconnect_auth.is_some() {
+                "Connessione…".into()
+            } else {
+                "Online".into()
+            },
             socket_generation: 0,
             ws_tx: None,
             typing_indicator: String::new(),
@@ -684,6 +695,9 @@ impl TelepathyApp {
             safety_number,
         };
         *self.inner.borrow_mut() = Some(runtime);
+        if let Some(sess) = reconnect_auth {
+            self.connect_live_socket(sess);
+        }
         Ok(())
     }
 
@@ -1191,6 +1205,7 @@ impl TelepathyApp {
         let guard = self.inner.borrow();
         let r = guard.as_ref().unwrap();
         let q = query.trim().to_lowercase();
+        let hide_demo = r.auth.is_some();
         let list = r
             .sync
             .store()
@@ -1198,6 +1213,7 @@ impl TelepathyApp {
             .map_err(|e| err("E_DB", e.to_string()))?;
         let rows: Vec<ThreadRow> = list
             .into_iter()
+            .filter(|t| !hide_demo || !is_demo_thread(&t.id))
             .filter(|t| {
                 q.is_empty()
                     || t.title.to_lowercase().contains(&q)
@@ -1238,6 +1254,9 @@ impl TelepathyApp {
         let now = now_ms() as i64;
         let guard = self.inner.borrow();
         let r = guard.as_ref().unwrap();
+        if thread_id.is_empty() || (r.auth.is_some() && is_demo_thread(&thread_id)) {
+            return Ok(Table::from(Vec::new()));
+        }
         let msgs = if query.trim().is_empty() {
             r.sync
                 .store()

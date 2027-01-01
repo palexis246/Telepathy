@@ -98,7 +98,9 @@ test "hardened backend protocol: invite auth, one-time WS ticket, fail-closed en
   expect text "socket-badge" == "@alex · Connesso"
 
   tap "tab-chats"
-  tap "thread-grp_live"
+  // Demo threads must stay hidden once connected to a real account
+  expect tree missing "thread-thr_home"
+  expect tree has "thread-grp_live"
   expect text "active-thread-title" == "Gruppo Live"
   expect text "typing-banner" == "sara sta scrivendo…"
   expect tree has "incoming-call-banner"
@@ -115,4 +117,6 @@ test "hardened backend protocol: invite auth, one-time WS ticket, fail-closed en
 
   tap "tab-settings"
   tap "btn-sign-out"
+  tap "tab-chats"
+  expect tree has "thread-thr_home"
   expect no failures
