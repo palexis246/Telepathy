@@ -33,6 +33,10 @@ type AppStatus = {
   pendingOutbox: number,
   syncCursor: number,
   vaultBackend: string,
+  socketState: string,
+  signedInUser: string,
+  typingIndicator: string,
+  incomingCallNote: string,
   lastActionNote: string,
   activeVideoStatus: string,
   playingVoiceId: string,
@@ -48,13 +52,18 @@ type CallSnapshot = {
   mlsEpoch: number,
   sframeFingerprint: string,
   rtcProvider: string,
+  incomingCallNote: string,
   callLogSummary: string,
 }
 
 type SettingsSnapshot = {
   displayName: string,
   deviceId: string,
+  signedIn: bool,
+  authUsername: string,
   serverUrl: string,
+  socketState: string,
+  keyPackagesUploaded: number,
   vaultSummary: string,
   mlsCiphersuite: string,
   safetyNumber: string,
@@ -77,7 +86,12 @@ component Telepathy:
   state selectedThreadId = "thr_family"
   state searchQuery = ""
   state draft = ""
+  state newGroupTitle = ""
   state serverInput = "http://127.0.0.1:8080"
+  state authUsername = ""
+  state authDisplayName = ""
+  state authPassword = ""
+  state authInviteCode = ""
   state playerInfo = ""
   state rtcInfo = ""
 
@@ -87,7 +101,10 @@ component Telepathy:
   resource call = callState() as shape CallSnapshot
   resource settings = settingsInfo() as shape SettingsSnapshot
 
+  mutation authOut as shape string refreshes status, threads, messages, settings
+  mutation groupOut as shape string refreshes status, threads then selectCreatedGroup
   mutation sendOut as shape string refreshes status, threads, messages
+  mutation typingOut as shape string
   mutation syncOut as shape string refreshes status, threads, messages
   mutation offlineOut as shape string refreshes status, threads, messages
   mutation videoOut as shape string refreshes status, threads, messages
@@ -116,13 +133,19 @@ component Telepathy:
     unread=0,
   )
 
-  derive problem = match failure(sendOut) {
+  derive problem = match failure(authOut) {
     case some(f) => `${f.code}: ${f.message}`,
-    case none => match failure(syncOut) {
+    case none => match failure(sendOut) {
       case some(f) => `${f.code}: ${f.message}`,
-      case none => match failure(videoOut) {
+      case none => match failure(syncOut) {
         case some(f) => `${f.code}: ${f.message}`,
-        case none => ""
+        case none => match failure(videoOut) {
+          case some(f) => `${f.code}: ${f.message}`,
+          case none => match failure(seekOut) {
+            case some(f) => `${f.code}: ${f.message}`,
+            case none => ""
+          }
+        }
       }
     }
   }
@@ -134,14 +157,59 @@ component Telepathy:
     selectedThreadId = id
     activeTab = "chats"
 
+  action selectCreatedGroup:
+    match groupOut:
+      some(newId):
+        if newId != "":
+          selectedThreadId = newId
+      none:
+        selectedThreadId = selectedThreadId
+
   action editSearch(v: string):
     searchQuery = v
 
+  action editNewGroup(v: string):
+    newGroupTitle = v
+
   action editDraft(v: string):
     draft = v
+    send typingOut = sendTyping(selectedThreadId, v.trim() != "")
 
   action editServer(v: string):
     serverInput = v
+
+  action editAuthUser(v: string):
+    authUsername = v
+
+  action editAuthDisplay(v: string):
+    authDisplayName = v
+
+  action editAuthPass(v: string):
+    authPassword = v
+
+  action editAuthInvite(v: string):
+    authInviteCode = v
+
+  action doRegister:
+    send authOut = registerAccount(
+      serverInput,
+      authUsername,
+      authDisplayName,
+      authPassword,
+      authInviteCode,
+    )
+
+  action doSignIn:
+    send authOut = signInAccount(serverInput, authUsername, authPassword)
+
+  action doSignOut:
+    send authOut = signOutAccount()
+
+  action doCreateGroup:
+    if newGroupTitle.trim() != "" && !pending(groupOut):
+      let title = newGroupTitle
+      newGroupTitle = ""
+      send groupOut = createGroupThread(title)
 
   action doSendText:
     if draft.trim() != "" && !pending(sendOut):
@@ -260,7 +328,14 @@ component Telepathy:
           background-color=(status.offlineMode ? "light-dark(#fef3c7, #451a03)" : "light-dark(#dbeafe, #1e3a8a)")
           color=(status.offlineMode ? "light-dark(#92400e, #fcd34d)" : "light-dark(#1d4ed8, #bfdbfe)")
           testId="network-badge"
-        text `In coda: ${status.pendingOutbox}` font-size="max(12px, 0.75rem)"
+        text status.socketState font-size="max(11px, 0.6875rem)"
+          font-weight=600
+          padding="3px 8px"
+          border-radius=12
+          background-color="light-dark(#e2e8f0, #1e293b)"
+          color="light-dark(#334155, #cbd5e1)"
+          testId="socket-badge"
+        text `${status.signedInUser} · In coda: ${status.pendingOutbox}` font-size="max(12px, 0.75rem)"
           font-weight=600
           color="light-dark(#475569, #cbd5e1)"
           flex=1
@@ -347,6 +422,36 @@ component Telepathy:
           align-self="center"
           testId="problem"
 
+      if status.incomingCallNote != "":
+        row align-items="center" gap=8 padding="6px 10px" box-sizing="border-box" border-radius=8 background-color="light-dark(#dcfce7, #14532d)" width="100%" max-width=1120 align-self="center" flex-shrink=0:
+          text status.incomingCallNote font-size="max(12px, 0.75rem)"
+            font-weight=600
+            color="light-dark(#15803d, #86efac)"
+            flex=1
+            testId="incoming-call-banner"
+          button "Apri chiamata" press=openTab("calls")
+            testId="btn-open-incoming"
+            min-height=28
+            padding="0 10px"
+            appearance="none"
+            display="flex"
+            align-items="center"
+            justify-content="center"
+            font-size="max(12px, 0.75rem)"
+            font-weight=600
+            border-radius=6
+            background-color="light-dark(#15803d, #22c55e)"
+            color="light-dark(#ffffff, #052e16)"
+
+      if status.typingIndicator != "":
+        text status.typingIndicator font-size="max(12px, 0.75rem)"
+          font-weight=600
+          color="light-dark(#0f766e, #5eead4)"
+          width="100%"
+          max-width=1120
+          align-self="center"
+          testId="typing-banner"
+
       if status.lastActionNote != "":
         text status.lastActionNote font-size="max(12px, 0.75rem)"
           color="light-dark(#475569, #94a3b8)"
@@ -370,6 +475,30 @@ component Telepathy:
               flex=1
               min-width=0
               testId="search-input"
+            input value=newGroupTitle
+              input=editNewGroup
+              placeholder="Nuovo gruppo MLS…"
+              aria-label="Nome nuovo gruppo MLS"
+              height=34
+              padding-left=10
+              padding-right=10
+              border-radius=8
+              width="11rem"
+              testId="new-group-input"
+            button "+ Gruppo" press=doCreateGroup
+              disabled=pending(groupOut)
+              testId="btn-create-group"
+              min-height=34
+              padding="0 10px"
+              appearance="none"
+              display="flex"
+              align-items="center"
+              justify-content="center"
+              font-size="max(12px, 0.75rem)"
+              font-weight=600
+              border-radius=8
+              background-color="light-dark(#e2e8f0, #1e293b)"
+              color="light-dark(#0f172a, #e2e8f0)"
             text status.vaultBackend font-size="max(11px, 0.6875rem)"
               color="light-dark(#64748b, #94a3b8)"
               testId="vault-backend"
@@ -697,6 +826,137 @@ component Telepathy:
       else:
         scroll flex=1 min-height=0 width="100%" max-width=1120 align-self="center":
           column gap=12 padding-bottom=24:
+            column gap=8 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
+              text "Account & Connessione Server (Tailscale Funnel)" font-size="max(16px, 1rem)"
+                font-weight=700
+                color="light-dark(#0f172a, #f8fafc)"
+              text `Server: ${settings.serverUrl} · Socket: ${settings.socketState} · KeyPackages: ${settings.keyPackagesUploaded}` font-size="max(12px, 0.75rem)"
+                color="light-dark(#64748b, #94a3b8)"
+                testId="settings-server-current"
+              if settings.signedIn:
+                row align-items="center" gap=8:
+                  text `Connesso come @${settings.authUsername} (${settings.displayName})` font-size="max(13px, 0.8125rem)"
+                    font-weight=600
+                    color="light-dark(#0f766e, #5eead4)"
+                    flex=1
+                    testId="settings-signed-in"
+                  button "Disconnetti" press=doSignOut
+                    testId="btn-sign-out"
+                    min-height=32
+                    padding="0 12px"
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    font-size="max(12px, 0.75rem)"
+                    font-weight=600
+                    border-radius=8
+                    background-color="light-dark(#fee2e2, #450a0a)"
+                    color="light-dark(#b91c1c, #fca5a5)"
+              else:
+                column gap=6:
+                  row gap=8:
+                    input value=serverInput
+                      input=editServer
+                      placeholder="https://<node>.<tailnet>.ts.net"
+                      aria-label="URL server Telepathy"
+                      height=34
+                      padding-left=10
+                      padding-right=10
+                      border-radius=8
+                      flex=1
+                      min-width=0
+                      testId="settings-server-input"
+                    button "Salva URL" press=doSaveServer
+                      testId="settings-save-server"
+                      min-height=34
+                      padding="0 12px"
+                      appearance="none"
+                      display="flex"
+                      align-items="center"
+                      justify-content="center"
+                      font-size="max(12px, 0.75rem)"
+                      font-weight=600
+                      border-radius=8
+                      background-color="light-dark(#e2e8f0, #334155)"
+                      color="light-dark(#0f172a, #f8fafc)"
+                  row gap=8:
+                    input value=authUsername
+                      input=editAuthUser
+                      placeholder="Username"
+                      aria-label="Username"
+                      height=34
+                      padding-left=10
+                      padding-right=10
+                      border-radius=8
+                      flex=1
+                      min-width=0
+                      testId="auth-username"
+                    input value=authDisplayName
+                      input=editAuthDisplay
+                      placeholder="Nome visualizzato"
+                      aria-label="Nome visualizzato"
+                      height=34
+                      padding-left=10
+                      padding-right=10
+                      border-radius=8
+                      flex=1
+                      min-width=0
+                      testId="auth-display-name"
+                  row gap=8:
+                    input type="password"
+                      value=authPassword
+                      input=editAuthPass
+                      placeholder="Password (>= 8 caratteri)"
+                      aria-label="Password"
+                      height=34
+                      padding-left=10
+                      padding-right=10
+                      border-radius=8
+                      flex=1
+                      min-width=0
+                      testId="auth-password"
+                    input value=authInviteCode
+                      input=editAuthInvite
+                      placeholder="Codice invito (solo registrazione)"
+                      aria-label="Codice invito"
+                      height=34
+                      padding-left=10
+                      padding-right=10
+                      border-radius=8
+                      flex=1
+                      min-width=0
+                      testId="auth-invite"
+                  row gap=8:
+                    button "Registra con invito" press=doRegister
+                      disabled=pending(authOut)
+                      testId="btn-register"
+                      flex=1
+                      min-height=36
+                      appearance="none"
+                      display="flex"
+                      align-items="center"
+                      justify-content="center"
+                      font-size="max(13px, 0.8125rem)"
+                      font-weight=600
+                      border-radius=8
+                      background-color="light-dark(#0f766e, #14b8a6)"
+                      color="light-dark(#ffffff, #042f2e)"
+                    button "Accedi" press=doSignIn
+                      disabled=pending(authOut)
+                      testId="btn-login"
+                      flex=1
+                      min-height=36
+                      appearance="none"
+                      display="flex"
+                      align-items="center"
+                      justify-content="center"
+                      font-size="max(13px, 0.8125rem)"
+                      font-weight=600
+                      border-radius=8
+                      background-color="light-dark(#1d4ed8, #3b82f6)"
+                      color="light-dark(#ffffff, #eff6ff)"
+
             column gap=6 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
               text "Sicurezza E2EE & Vault Locale" font-size="max(16px, 1rem)"
                 font-weight=700
@@ -712,39 +972,6 @@ component Telepathy:
               text `Safety Number: ${settings.safetyNumber}` font-size="max(12px, 0.75rem)"
                 color="light-dark(#0f766e, #5eead4)"
                 testId="settings-safety"
-
-            column gap=8 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
-              text "Endpoint Backend (Tailscale Funnel) & Cloudflare R2" font-size="max(16px, 1rem)"
-                font-weight=700
-                color="light-dark(#0f172a, #f8fafc)"
-              text `Server configurato: ${settings.serverUrl}` font-size="max(12px, 0.75rem)"
-                color="light-dark(#64748b, #94a3b8)"
-                testId="settings-server-current"
-              row gap=8:
-                input value=serverInput
-                  input=editServer
-                  placeholder="https://<node>.<tailnet>.ts.net"
-                  aria-label="URL server Telepathy"
-                  height=34
-                  padding-left=10
-                  padding-right=10
-                  border-radius=8
-                  flex=1
-                  min-width=0
-                  testId="settings-server-input"
-                button "Salva URL" press=doSaveServer
-                  testId="settings-save-server"
-                  min-height=34
-                  padding="0 12px"
-                  appearance="none"
-                  display="flex"
-                  align-items="center"
-                  justify-content="center"
-                  font-size="max(12px, 0.75rem)"
-                  font-weight=600
-                  border-radius=8
-                  background-color="light-dark(#0f766e, #14b8a6)"
-                  color="light-dark(#ffffff, #042f2e)"
 
             column gap=6 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
               text "Piano & Entitlements (Open-Core)" font-size="max(16px, 1rem)"
