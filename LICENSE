@@ -1,0 +1,13 @@
+# Telepathy Licensing
+
+Telepathy is distributed under a hybrid Open-Core licensing structure:
+
+- **`core-rust/`** (protocol types, E2EE MLS engine, encrypted local storage, media chunk cryptography, sync state machine, entitlement verification):
+  Licensed under the **Apache License, Version 2.0** (`core-rust/LICENSE-APACHE`).
+
+- **`server-rust/`**, **`app-exact/`**, and **`infra/`** (backend server, client application, deployment configurations):
+  Licensed under the **GNU Affero General Public License v3.0 or later** (`server-rust/LICENSE-AGPL`, `app-exact/LICENSE-AGPL`).
+
+Copyright (c) 2024-2027 Piero Tupone.
+
+Commercial licensing inquiries for proprietary enterprise extensions may be arranged directly with the copyright holder.

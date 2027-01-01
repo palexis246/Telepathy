@@ -43,9 +43,8 @@ valkey-data/
 data/local/
 
 # ==============================================================================
-# Local Private Tooling & OS Metadata
+# OS Metadata & Editor Swap Files
 # ==============================================================================
-.agents/
 .DS_Store
 .AppleDouble
 .LSOverride

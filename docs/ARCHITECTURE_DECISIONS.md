@@ -1,8 +1,9 @@
 # Architecture Decisions & Technology Evaluation
 
-**Status:** Proposed (awaiting confirmation before Phase 2 scaffolding)  
+**Status:** Accepted  
 **Target Platforms:** iOS, Android, macOS, Web (Tier-1); Linux, Windows (Tier-2)  
 **Hosting Model:** Self-hosted Apple Silicon Mac mini behind Tailscale Funnel + Cloudflare R2 (zero local media storage)
+**Licensing Model:** Hybrid Open-Core (`Apache-2.0` for `core-rust/`, `AGPL-3.0-or-later` for `server-rust/` and `app-exact/`)
 
 ---
 
@@ -210,11 +211,12 @@ Review of 2025–2026 **Apple App Store Guideline 3.1.1** and **Google Play Exte
   - `true` on **Web**, **macOS Direct**, **Linux**, and **Windows**.
   - `false` by default on **App Store (iOS)** and **Google Play (Android)** release profiles until native IAP (StoreKit 2 / Play Billing) or regional external-link entitlements are explicitly enabled.
 
-### Proposed Open-Core Licensing (Confirmation Needed)
+### Open-Core Licensing (Confirmed)
 
-1. **Option A (Recommended Open-Core):** `core-rust/` under **Apache-2.0 / MIT** (clean library reuse), `server-rust/` and `app-exact/` under **AGPL-3.0-or-later** (prevents closed-source hosted clones while enabling commercial dual-licensing later).
-2. **Option B (Permissive):** **MIT** or **Apache-2.0** across the entire monorepo.
-3. **Option C (Uniform Copyleft):** **AGPL-3.0-or-later** across the entire monorepo.
+Telepathy uses a hybrid Open-Core licensing model:
+
+- **`core-rust/`:** Licensed under **Apache License 2.0** (`core-rust/LICENSE-APACHE`), allowing clean library reuse across clients and tooling.
+- **`server-rust/` and `app-exact/`:** Licensed under **GNU AGPL-3.0-or-later** (`server-rust/LICENSE-AGPL`, `app-exact/LICENSE-AGPL`), keeping self-hosted and network deployments open while preserving commercial dual-licensing flexibility in the future.
 
 ---
 
@@ -235,10 +237,9 @@ Checked on current development host (`arm64`, macOS 27.3):
 
 ---
 
-## 9. Decisions Required Before Proceeding to Phase 2
+## 9. Approved Decisions
 
-1. **Frontend Confirmation (ADR-001):** Confirm **Expo Exact (`Contract` + `app.rs` + app-owned modules)** with Web/iOS/macOS/Android as Tier-1 and Linux/Windows as Tier-2 experimental (or switch to Flutter + FRB / Expo RN + Nitro).
-2. **Real-Time Media Plane Confirmation (ADR-004):** Confirm **Cloudflare Realtime (TURN + SFU)** as default zero-port media plane (1,000 GB/month free, SFrame E2EE) with `LiveKit` kept behind the `RtcTransportProvider` abstraction.
-3. **Open-Core License (ADR-006):** Choose Option A (Apache-2.0 `core-rust` + AGPL-3.0 app/server), Option B (MIT/Apache-2.0 all), or Option C (AGPL-3.0 all).
-4. **Local Toolchain Installation:** Confirm installation of missing local tools (`rustup`/Rust targets, `bun`, and `expo/exact` CLI) for Phase 2.
-5. **Irreversible Remote Git Reset (Phase 0 Finalization):** Confirm executing the force-push and remote cleanup on `https://github.com/palexis246/Telepathy` (`git push -f origin main`, `git push origin --delete develop`, and updating the GitHub repository description).
+1. **Frontend (ADR-001):** Confirmed **Expo Exact (`Contract` + `app.rs` + app-owned modules)** backed by a decoupled `core-rust/` workspace (Tier-1: Web, iOS, macOS, Android; Tier-2: Linux, Windows).
+2. **Real-Time Media Plane (ADR-004):** Confirmed **Cloudflare Realtime (SFU + TURN Anycast)** as default zero-port media plane with `LiveKit` supported via `RtcTransportProvider`.
+3. **Open-Core License (ADR-006):** Confirmed hybrid **Apache-2.0** (`core-rust/`) + **AGPL-3.0-or-later** (`server-rust/`, `app-exact/`).
+4. **Local Toolchain & Repository Reset:** Clean orphan history pushed to `origin/main`, legacy `develop` branch removed, and local Rust/Bun/Exact toolchain provisioned.
