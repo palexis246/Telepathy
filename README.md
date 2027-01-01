@@ -54,7 +54,7 @@ cargo check --manifest-path core-rust/Cargo.toml -p telepathy-core --no-default-
 cp .env.example .env
 chmod 600 .env
 cargo test --manifest-path server-rust/Cargo.toml
-docker compose -f infra/docker-compose.yml up -d
+docker compose --env-file .env -f infra/docker-compose.yml up -d
 ```
 
 See [infra/DEPLOYMENT.md](infra/DEPLOYMENT.md) for full self-hosted node, HTTPS tunnel, and object storage setup instructions.

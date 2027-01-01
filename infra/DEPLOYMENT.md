@@ -34,8 +34,8 @@ This guide describes how to run the Telepathy backend on an always-on self-hoste
 ## 2. Start PostgreSQL & Valkey (ARM64)
 
 ```sh
-docker compose -f infra/docker-compose.yml up -d
-docker compose -f infra/docker-compose.yml ps
+docker compose --env-file .env -f infra/docker-compose.yml up -d
+docker compose --env-file .env -f infra/docker-compose.yml ps
 ```
 
 Both services bind strictly to `127.0.0.1` (`5432` and `6379`) and are never exposed to the LAN or Internet.
