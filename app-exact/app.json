@@ -1,0 +1,34 @@
+{
+  "app": {
+    "id": "io.github.palexis246.telepathy",
+    "name": "Telepathy"
+  },
+  "grants": [
+    "net.fetch https:",
+    "net.websocket wss:",
+    "net.fetch http://127.0.0.1:8080",
+    "net.websocket ws://127.0.0.1:8080",
+    "secret.keep telepathy.db.master_key",
+    "secret.keep telepathy.auth.token"
+  ],
+  "host": {
+    "android": {
+      "minSdkVersion": 29
+    },
+    "ios": {
+      "localNetworking": "Connect to a local Telepathy server during development.",
+      "minimumOS": "18.0"
+    },
+    "macos": {
+      "appTransportSecurity": {
+        "allowsLocalNetworking": true
+      },
+      "minimumOS": "15.0"
+    }
+  },
+  "name": "Telepathy",
+  "packages": [
+    "local/media-player",
+    "local/rtc-call"
+  ]
+}

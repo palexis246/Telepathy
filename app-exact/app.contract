@@ -1,0 +1,811 @@
+use prepareEncryptedStream, seekSegment, playbackCapabilities from "local/media-player"
+use startCallSession, rotateSFrameKey, setCallControls, endCallSession from "local/rtc-call"
+
+type ThreadRow = {
+  id: string,
+  title: string,
+  isGroup: bool,
+  memberCount: number,
+  mlsEpoch: number,
+  safetyNumber: string,
+  preview: string,
+  unread: number,
+}
+
+type MessageRow = {
+  id: string,
+  threadId: string,
+  senderName: string,
+  isMine: bool,
+  kind: string,
+  body: string,
+  deliveryLabel: string,
+  deliveryCode: string,
+  mediaObjectKey: string,
+  mediaSegments: number,
+  mediaDurationMs: number,
+  mediaResolution: string,
+  waveformText: string,
+}
+
+type AppStatus = {
+  offlineMode: bool,
+  pendingOutbox: number,
+  syncCursor: number,
+  vaultBackend: string,
+  lastActionNote: string,
+  activeVideoStatus: string,
+  playingVoiceId: string,
+}
+
+type CallSnapshot = {
+  active: bool,
+  callId: string,
+  threadTitle: string,
+  withVideo: bool,
+  muted: bool,
+  cameraOn: bool,
+  mlsEpoch: number,
+  sframeFingerprint: string,
+  rtcProvider: string,
+  callLogSummary: string,
+}
+
+type SettingsSnapshot = {
+  displayName: string,
+  deviceId: string,
+  serverUrl: string,
+  vaultSummary: string,
+  mlsCiphersuite: string,
+  safetyNumber: string,
+  tierLabel: string,
+  instanceModeLabel: string,
+  entitlementLimits: string,
+  supporterBadge: bool,
+  enableExternalDonations: bool,
+  platformLabel: string,
+}
+
+fn deliveryColor(code: string) -> string:
+  (code == "queued_offline" ? "light-dark(#9a5b13, #f7c97e)" :
+    code == "sending" ? "light-dark(#2c5ea8, #9ec5ff)" :
+    code == "failed" ? "light-dark(#b42318, #fda29b)" :
+    "light-dark(#0f766e, #5eead4)")
+
+component Telepathy:
+  state activeTab = "chats"
+  state selectedThreadId = "thr_family"
+  state searchQuery = ""
+  state draft = ""
+  state serverInput = "http://127.0.0.1:8080"
+  state playerInfo = ""
+  state rtcInfo = ""
+
+  resource status = appStatus() as shape AppStatus
+  resource threads = listThreads(searchQuery) as shape ThreadRow[] else empty()
+  resource messages = listMessages(selectedThreadId, searchQuery) as shape MessageRow[] else empty()
+  resource call = callState() as shape CallSnapshot
+  resource settings = settingsInfo() as shape SettingsSnapshot
+
+  mutation sendOut as shape string refreshes status, threads, messages
+  mutation syncOut as shape string refreshes status, threads, messages
+  mutation offlineOut as shape string refreshes status, threads, messages
+  mutation videoOut as shape string refreshes status, threads, messages
+  mutation seekOut as shape string refreshes status
+  mutation voiceOut as shape string refreshes status, threads, messages
+  mutation voicePlayOut as shape string refreshes status
+  mutation callActionOut as shape string refreshes call, status
+  mutation settingsOut as shape string refreshes settings, status
+
+  mutation nativeMediaPrepare as shape string then captureMediaStatus
+  mutation nativeMediaSeek as shape string then captureMediaStatus
+  mutation nativeMediaCaps as shape string then captureMediaStatus
+  mutation nativeRtcStart as shape string then captureRtcStatus
+  mutation nativeRtcRotate as shape string then captureRtcStatus
+  mutation nativeRtcControls as shape string then captureRtcStatus
+  mutation nativeRtcEnd as shape string then captureRtcStatus
+
+  derive currentThread = threads.slice(0, 200).find(t => t.id == selectedThreadId) ?? ThreadRow(
+    id="thr_family",
+    title="Famiglia",
+    isGroup=true,
+    memberCount=4,
+    mlsEpoch=1,
+    safetyNumber="",
+    preview="",
+    unread=0,
+  )
+
+  derive problem = match failure(sendOut) {
+    case some(f) => `${f.code}: ${f.message}`,
+    case none => match failure(syncOut) {
+      case some(f) => `${f.code}: ${f.message}`,
+      case none => match failure(videoOut) {
+        case some(f) => `${f.code}: ${f.message}`,
+        case none => ""
+      }
+    }
+  }
+
+  action openTab(tab: string):
+    activeTab = tab
+
+  action selectThread(id: string):
+    selectedThreadId = id
+    activeTab = "chats"
+
+  action editSearch(v: string):
+    searchQuery = v
+
+  action editDraft(v: string):
+    draft = v
+
+  action editServer(v: string):
+    serverInput = v
+
+  action doSendText:
+    if draft.trim() != "" && !pending(sendOut):
+      let text = draft
+      draft = ""
+      send sendOut = sendText(selectedThreadId, text)
+
+  action doToggleOffline:
+    send offlineOut = setOfflineMode(!status.offlineMode)
+
+  action doSync:
+    send syncOut = syncOutbox()
+
+  action doAttachVideo:
+    send videoOut = sendVideoClip(selectedThreadId, "Clip HD istantaneo")
+    send nativeMediaCaps = playbackCapabilities()
+
+  action doPlayVideo(objectKey: string, totalSegments: number, durationMs: number):
+    send seekOut = seekVideoSegment(objectKey, 0)
+    send nativeMediaPrepare = prepareEncryptedStream(
+      objectKey=objectKey,
+      totalSegments=totalSegments,
+      durationMs=durationMs,
+    )
+
+  action doSeekVideo(objectKey: string, segIdx: number):
+    send seekOut = seekVideoSegment(objectKey, segIdx)
+    send nativeMediaSeek = seekSegment(objectKey=objectKey, segmentIndex=segIdx)
+
+  action doSendVoice:
+    send voiceOut = sendVoiceNote(selectedThreadId)
+
+  action doToggleVoice(msgId: string):
+    send voicePlayOut = toggleVoicePlay(msgId)
+
+  action doStartAudioCall:
+    activeTab = "calls"
+    send callActionOut = startCall(selectedThreadId, false)
+    send nativeRtcStart = startCallSession(
+      callId=`call-${selectedThreadId}`,
+      provider="cloudflare_realtime",
+      sframeKeyFingerprint=currentThread.safetyNumber.slice(0, 11),
+      withVideo=false,
+    )
+
+  action doStartVideoCall:
+    activeTab = "calls"
+    send callActionOut = startCall(selectedThreadId, true)
+    send nativeRtcStart = startCallSession(
+      callId=`call-${selectedThreadId}`,
+      provider="cloudflare_realtime",
+      sframeKeyFingerprint=currentThread.safetyNumber.slice(0, 11),
+      withVideo=true,
+    )
+
+  action doToggleMute:
+    send callActionOut = toggleCallMute()
+    send nativeRtcControls = setCallControls(
+      callId=call.callId,
+      muted=!call.muted,
+      cameraOn=call.cameraOn,
+    )
+
+  action doToggleCamera:
+    send callActionOut = toggleCallVideo()
+    send nativeRtcControls = setCallControls(
+      callId=call.callId,
+      muted=call.muted,
+      cameraOn=!call.cameraOn,
+    )
+
+  action doRotateSFrame:
+    send callActionOut = rotateCallKey()
+    send nativeRtcRotate = rotateSFrameKey(
+      callId=call.callId,
+      nextEpoch=call.mlsEpoch + 1,
+      sframeKeyFingerprint=call.sframeFingerprint,
+    )
+
+  action doEndCall:
+    send callActionOut = endCall()
+    send nativeRtcEnd = endCallSession(callId=call.callId)
+
+  action doSaveServer:
+    send settingsOut = updateServerUrl(serverInput)
+
+  action doToggleDonationsPreview:
+    send settingsOut = setDonationFlagOverride(!settings.enableExternalDonations)
+
+  action captureMediaStatus:
+    playerInfo = nativeMediaSeek ?? nativeMediaPrepare ?? nativeMediaCaps ?? playerInfo
+
+  action captureRtcStatus:
+    rtcInfo = nativeRtcEnd ?? nativeRtcRotate ?? nativeRtcControls ?? nativeRtcStart ?? rtcInfo
+
+  view:
+    column width="100%" height="100%" padding=12 gap=10 box-sizing="border-box" background-color="light-dark(#f4f6f9, #10131a)":
+      head title="Telepathy"
+
+      row align-items="center" gap=8 flex-shrink=0 width="100%" max-width=1120 align-self="center":
+        text "Telepathy" font-size="max(20px, 1.25rem)"
+          font-weight=700
+          color="light-dark(#0f172a, #f1f5f9)"
+          testId="app-title"
+        text "E2EE · MLS" font-size="max(12px, 0.75rem)"
+          font-weight=600
+          padding="3px 8px"
+          border-radius=12
+          background-color="light-dark(#ccfbf1, #134e4a)"
+          color="light-dark(#0f766e, #99f6e4)"
+          testId="e2ee-badge"
+        text (status.offlineMode ? "Offline" : "Online") font-size="max(12px, 0.75rem)"
+          font-weight=600
+          padding="3px 8px"
+          border-radius=12
+          background-color=(status.offlineMode ? "light-dark(#fef3c7, #451a03)" : "light-dark(#dbeafe, #1e3a8a)")
+          color=(status.offlineMode ? "light-dark(#92400e, #fcd34d)" : "light-dark(#1d4ed8, #bfdbfe)")
+          testId="network-badge"
+        text `In coda: ${status.pendingOutbox}` font-size="max(12px, 0.75rem)"
+          font-weight=600
+          color="light-dark(#475569, #cbd5e1)"
+          flex=1
+          testId="outbox-count"
+        button (status.offlineMode ? "Torna online" : "Simula offline") press=doToggleOffline
+          testId="toggle-offline"
+          min-height=30
+          padding="0 10px"
+          appearance="none"
+          display="flex"
+          align-items="center"
+          justify-content="center"
+          font-size="max(12px, 0.75rem)"
+          font-weight=600
+          border-radius=6
+          background-color="light-dark(#e2e8f0, #1e293b)"
+          color="light-dark(#0f172a, #e2e8f0)"
+        button "Sincronizza" press=doSync
+          testId="sync-now"
+          min-height=30
+          padding="0 10px"
+          appearance="none"
+          display="flex"
+          align-items="center"
+          justify-content="center"
+          font-size="max(12px, 0.75rem)"
+          font-weight=600
+          border-radius=6
+          background-color="light-dark(#0f766e, #14b8a6)"
+          color="light-dark(#ffffff, #042f2e)"
+
+      row role="tablist" gap=6 flex-shrink=0 width="100%" max-width=1120 align-self="center":
+        button "Chat" role="tab"
+          aria-selected=(activeTab == "chats")
+          press=openTab("chats")
+          testId="tab-chats"
+          flex=1
+          min-height=34
+          appearance="none"
+          display="flex"
+          align-items="center"
+          justify-content="center"
+          font-size="max(13px, 0.8125rem)"
+          font-weight=600
+          border-radius=8
+          background-color=(activeTab == "chats" ? "light-dark(#0f172a, #e2e8f0)" : "light-dark(#e2e8f0, #1e293b)")
+          color=(activeTab == "chats" ? "light-dark(#ffffff, #0f172a)" : "light-dark(#334155, #cbd5e1)")
+        button (call.active ? "Chiamate (Attiva)" : "Chiamate") role="tab"
+          aria-selected=(activeTab == "calls")
+          press=openTab("calls")
+          testId="tab-calls"
+          flex=1
+          min-height=34
+          appearance="none"
+          display="flex"
+          align-items="center"
+          justify-content="center"
+          font-size="max(13px, 0.8125rem)"
+          font-weight=600
+          border-radius=8
+          background-color=(activeTab == "calls" ? "light-dark(#0f172a, #e2e8f0)" : "light-dark(#e2e8f0, #1e293b)")
+          color=(activeTab == "calls" ? "light-dark(#ffffff, #0f172a)" : "light-dark(#334155, #cbd5e1)")
+        button "Impostazioni" role="tab"
+          aria-selected=(activeTab == "settings")
+          press=openTab("settings")
+          testId="tab-settings"
+          flex=1
+          min-height=34
+          appearance="none"
+          display="flex"
+          align-items="center"
+          justify-content="center"
+          font-size="max(13px, 0.8125rem)"
+          font-weight=600
+          border-radius=8
+          background-color=(activeTab == "settings" ? "light-dark(#0f172a, #e2e8f0)" : "light-dark(#e2e8f0, #1e293b)")
+          color=(activeTab == "settings" ? "light-dark(#ffffff, #0f172a)" : "light-dark(#334155, #cbd5e1)")
+
+      if problem != "":
+        text problem font-size="max(12px, 0.75rem)"
+          color="light-dark(#b42318, #fda29b)"
+          width="100%"
+          max-width=1120
+          align-self="center"
+          testId="problem"
+
+      if status.lastActionNote != "":
+        text status.lastActionNote font-size="max(12px, 0.75rem)"
+          color="light-dark(#475569, #94a3b8)"
+          width="100%"
+          max-width=1120
+          align-self="center"
+          testId="status-note"
+
+      if activeTab == "chats":
+        column flex=1 min-height=0 gap=8 width="100%" max-width=1120 align-self="center":
+          row gap=8 align-items="center" flex-shrink=0:
+            input value=searchQuery
+              input=editSearch
+              inputmode="search"
+              placeholder="Cerca nei messaggi cifrati (FTS locale)"
+              aria-label="Cerca messaggi"
+              height=34
+              padding-left=10
+              padding-right=10
+              border-radius=8
+              flex=1
+              min-width=0
+              testId="search-input"
+            text status.vaultBackend font-size="max(11px, 0.6875rem)"
+              color="light-dark(#64748b, #94a3b8)"
+              testId="vault-backend"
+
+          row gap=6 flex-shrink=0:
+            for th in threads key=th.id:
+              button `${th.title} (Ep.${th.mlsEpoch})` press=selectThread(th.id)
+                testId=`thread-${th.id}`
+                flex=1
+                min-height=34
+                appearance="none"
+                display="flex"
+                align-items="center"
+                justify-content="center"
+                font-size="max(12px, 0.75rem)"
+                font-weight=600
+                border-radius=8
+                background-color=(th.id == selectedThreadId ? "light-dark(#0f766e, #14b8a6)" : "light-dark(#ffffff, #1e293b)")
+                color=(th.id == selectedThreadId ? "light-dark(#ffffff, #042f2e)" : "light-dark(#0f172a, #e2e8f0)")
+
+          row align-items="center" gap=8 padding="8px 12px" border-radius=10 background-color="light-dark(#ffffff, #1a202c)" flex-shrink=0:
+            column flex=1 min-width=0 gap=2:
+              text currentThread.title font-size="max(15px, 0.9375rem)"
+                font-weight=700
+                color="light-dark(#0f172a, #f8fafc)"
+                testId="active-thread-title"
+              text `MLS Epoca ${currentThread.mlsEpoch} · ${currentThread.memberCount} membri · Safety ${currentThread.safetyNumber.slice(0, 17)}` font-size="max(11px, 0.6875rem)"
+                color="light-dark(#64748b, #94a3b8)"
+                testId="active-thread-meta"
+            button "Chiama" press=doStartAudioCall
+              testId="btn-audio-call"
+              min-height=30
+              padding="0 10px"
+              appearance="none"
+              display="flex"
+              align-items="center"
+              justify-content="center"
+              font-size="max(12px, 0.75rem)"
+              font-weight=600
+              border-radius=6
+              background-color="light-dark(#e0f2fe, #1e3a5f)"
+              color="light-dark(#0369a1, #7dd3fc)"
+            button "Video" press=doStartVideoCall
+              testId="btn-video-call"
+              min-height=30
+              padding="0 10px"
+              appearance="none"
+              display="flex"
+              align-items="center"
+              justify-content="center"
+              font-size="max(12px, 0.75rem)"
+              font-weight=600
+              border-radius=6
+              background-color="light-dark(#dcfce7, #14532d)"
+              color="light-dark(#15803d, #86efac)"
+
+          if status.activeVideoStatus != "":
+            row align-items="center" gap=8 padding="6px 10px" border-radius=8 background-color="light-dark(#ecfeff, #164e63)" flex-shrink=0:
+              text status.activeVideoStatus font-size="max(12px, 0.75rem)"
+                font-weight=600
+                color="light-dark(#0e7490, #a5f3fc)"
+                flex=1
+                testId="video-player-status"
+              if playerInfo != "":
+                text playerInfo font-size="max(11px, 0.6875rem)"
+                  color="light-dark(#155e75, #67e8f9)"
+                  testId="native-media-status"
+
+          list id="message-list" listStyle="none" virtualized=true estimated-item-height=96 flex=1 min-height=0 testId="message-list":
+            for msg in messages key=msg.id:
+              column width="100%" box-sizing="border-box" padding-bottom=8:
+                column width="100%" padding=10 box-sizing="border-box" gap=6 border-radius=10 background-color=(msg.isMine ? "light-dark(#e6f4f1, #132a2e)" : "light-dark(#ffffff, #1e2433)"):
+                  row align-items="center" gap=8:
+                    text msg.senderName font-size="max(13px, 0.8125rem)"
+                      font-weight=700
+                      color=(msg.isMine ? "light-dark(#0f766e, #5eead4)" : "light-dark(#1d4ed8, #93c5fd)")
+                      flex=1
+                    text msg.deliveryLabel font-size="max(11px, 0.6875rem)"
+                      font-weight=600
+                      color=deliveryColor(msg.deliveryCode)
+                      testId=`delivery-${msg.id}`
+                  text msg.body font-size="max(14px, 0.875rem)"
+                    color="light-dark(#0f172a, #f1f5f9)"
+                    white-space="pre-wrap"
+                    testId=`msg-body-${msg.id}`
+
+                  if msg.kind == "video_clip":
+                    column gap=6 padding=8 border-radius=8 background-color="light-dark(#0f172a, #090d16)":
+                      row align-items="center" gap=8:
+                        text `fMP4 cifrato · ${msg.mediaResolution} · ${msg.mediaSegments} seg · R2 diretto` font-size="max(12px, 0.75rem)"
+                          font-weight=600
+                          color="light-dark(#e2e8f0, #f1f5f9)"
+                          flex=1
+                          testId=`video-meta-${msg.id}`
+                      row gap=6:
+                        button "Play istantaneo" press=doPlayVideo(msg.mediaObjectKey, msg.mediaSegments, msg.mediaDurationMs)
+                          testId=`video-play-${msg.id}`
+                          min-height=28
+                          padding="0 10px"
+                          appearance="none"
+                          display="flex"
+                          align-items="center"
+                          justify-content="center"
+                          font-size="max(12px, 0.75rem)"
+                          font-weight=600
+                          border-radius=6
+                          background-color="light-dark(#0d9488, #14b8a6)"
+                          color="light-dark(#ffffff, #042f2e)"
+                        button "Seek Seg 1" press=doSeekVideo(msg.mediaObjectKey, 1)
+                          testId=`video-seek1-${msg.id}`
+                          min-height=28
+                          padding="0 10px"
+                          appearance="none"
+                          display="flex"
+                          align-items="center"
+                          justify-content="center"
+                          font-size="max(12px, 0.75rem)"
+                          font-weight=600
+                          border-radius=6
+                          background-color="light-dark(#1e293b, #334155)"
+                          color="light-dark(#e2e8f0, #f8fafc)"
+                        button "Seek Seg 2" press=doSeekVideo(msg.mediaObjectKey, 2)
+                          testId=`video-seek2-${msg.id}`
+                          min-height=28
+                          padding="0 10px"
+                          appearance="none"
+                          display="flex"
+                          align-items="center"
+                          justify-content="center"
+                          font-size="max(12px, 0.75rem)"
+                          font-weight=600
+                          border-radius=6
+                          background-color="light-dark(#1e293b, #334155)"
+                          color="light-dark(#e2e8f0, #f8fafc)"
+
+                  if msg.kind == "voice_note":
+                    row align-items="center" gap=8 padding=8 border-radius=8 background-color="light-dark(#f1f5f9, #0f172a)":
+                      button (status.playingVoiceId == msg.id ? "Pausa" : "Riproduci") press=doToggleVoice(msg.id)
+                        testId=`voice-play-${msg.id}`
+                        min-height=28
+                        padding="0 10px"
+                        appearance="none"
+                        display="flex"
+                        align-items="center"
+                        justify-content="center"
+                        font-size="max(12px, 0.75rem)"
+                        font-weight=600
+                        border-radius=6
+                        background-color="light-dark(#0f766e, #14b8a6)"
+                        color="light-dark(#ffffff, #042f2e)"
+                      text msg.waveformText font-size="max(12px, 0.75rem)"
+                        color="light-dark(#334155, #cbd5e1)"
+                        flex=1
+                        testId=`voice-wave-${msg.id}`
+
+          row gap=6 align-items="center" flex-shrink=0:
+            button "+ Video" press=doAttachVideo
+              testId="btn-attach-video"
+              min-height=36
+              padding="0 10px"
+              appearance="none"
+              display="flex"
+              align-items="center"
+              justify-content="center"
+              font-size="max(12px, 0.75rem)"
+              font-weight=600
+              border-radius=8
+              background-color="light-dark(#e2e8f0, #1e293b)"
+              color="light-dark(#0f172a, #e2e8f0)"
+            button "+ Vocale" press=doSendVoice
+              testId="btn-attach-voice"
+              min-height=36
+              padding="0 10px"
+              appearance="none"
+              display="flex"
+              align-items="center"
+              justify-content="center"
+              font-size="max(12px, 0.75rem)"
+              font-weight=600
+              border-radius=8
+              background-color="light-dark(#e2e8f0, #1e293b)"
+              color="light-dark(#0f172a, #e2e8f0)"
+            input value=draft
+              input=editDraft
+              submit=doSendText
+              placeholder="Scrivi messaggio cifrato (funziona anche offline)..."
+              aria-label="Messaggio"
+              height=36
+              padding-left=10
+              padding-right=10
+              border-radius=8
+              flex=1
+              min-width=0
+              testId="composer-input"
+            button "Invia" press=doSendText
+              disabled=pending(sendOut)
+              testId="btn-send"
+              min-height=36
+              padding="0 14px"
+              appearance="none"
+              display="flex"
+              align-items="center"
+              justify-content="center"
+              font-size="max(13px, 0.8125rem)"
+              font-weight=600
+              border-radius=8
+              background-color="light-dark(#0f766e, #14b8a6)"
+              color="light-dark(#ffffff, #042f2e)"
+
+      elif activeTab == "calls":
+        scroll flex=1 min-height=0 width="100%" max-width=1120 align-self="center":
+          column gap=12 padding-bottom=20:
+            if call.active:
+              column gap=10 padding=16 border-radius=12 background-color="light-dark(#0f172a, #172033)":
+                text (call.withVideo ? `Videochiamata E2EE · ${call.threadTitle}` : `Chiamata Audio E2EE · ${call.threadTitle}`) font-size="max(18px, 1.125rem)"
+                  font-weight=700
+                  color="light-dark(#f8fafc, #ffffff)"
+                  testId="call-active-title"
+                text `SFrame MLS Epoca ${call.mlsEpoch} · Impronta ${call.sframeFingerprint} · Relay ${call.rtcProvider}` font-size="max(12px, 0.75rem)"
+                  color="light-dark(#5eead4, #99f6e4)"
+                  testId="call-sframe-meta"
+                text (call.muted ? "Microfono disattivato" : "Microfono attivo") font-size="max(13px, 0.8125rem)"
+                  color="light-dark(#cbd5e1, #e2e8f0)"
+                  testId="call-mic-state"
+                text (call.cameraOn ? "Videocamera attiva" : "Videocamera spenta") font-size="max(13px, 0.8125rem)"
+                  color="light-dark(#cbd5e1, #e2e8f0)"
+                  testId="call-cam-state"
+                if rtcInfo != "":
+                  text rtcInfo font-size="max(11px, 0.6875rem)"
+                    color="light-dark(#94a3b8, #cbd5e1)"
+                    testId="native-rtc-status"
+                row gap=8:
+                  button (call.muted ? "Riattiva microfono" : "Silenzia") press=doToggleMute
+                    testId="call-btn-mute"
+                    flex=1
+                    min-height=36
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    font-size="max(13px, 0.8125rem)"
+                    font-weight=600
+                    border-radius=8
+                    background-color="light-dark(#334155, #475569)"
+                    color="light-dark(#f8fafc, #ffffff)"
+                  button (call.cameraOn ? "Spegni video" : "Attiva video") press=doToggleCamera
+                    testId="call-btn-cam"
+                    flex=1
+                    min-height=36
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    font-size="max(13px, 0.8125rem)"
+                    font-weight=600
+                    border-radius=8
+                    background-color="light-dark(#334155, #475569)"
+                    color="light-dark(#f8fafc, #ffffff)"
+                  button "Ruota chiave SFrame" press=doRotateSFrame
+                    testId="call-btn-ratchet"
+                    flex=1
+                    min-height=36
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    font-size="max(13px, 0.8125rem)"
+                    font-weight=600
+                    border-radius=8
+                    background-color="light-dark(#0f766e, #14b8a6)"
+                    color="light-dark(#f0fdfa, #042f2e)"
+                  button "Termina" press=doEndCall
+                    testId="call-btn-end"
+                    flex=1
+                    min-height=36
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    font-size="max(13px, 0.8125rem)"
+                    font-weight=600
+                    border-radius=8
+                    background-color="light-dark(#dc2626, #ef4444)"
+                    color="light-dark(#ffffff, #fef2f2)"
+            else:
+              column gap=10 padding=16 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
+                text "Chiamate e Live Real-Time E2EE (WebRTC + SFrame)" font-size="max(16px, 1rem)"
+                  font-weight=700
+                  color="light-dark(#0f172a, #f8fafc)"
+                  testId="calls-idle-title"
+                text "Signaling tramite Mac mini dietro Tailscale Funnel; media relay blind via Cloudflare Realtime SFU/TURN con chiavi SFrame derivate dall'epoca OpenMLS." font-size="max(13px, 0.8125rem)"
+                  color="light-dark(#475569, #94a3b8)"
+                row gap=8:
+                  button `Avvia chiamata audio (${currentThread.title})` press=doStartAudioCall
+                    testId="calls-start-audio"
+                    flex=1
+                    min-height=38
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    font-size="max(13px, 0.8125rem)"
+                    font-weight=600
+                    border-radius=8
+                    background-color="light-dark(#0f766e, #14b8a6)"
+                    color="light-dark(#ffffff, #042f2e)"
+                  button `Avvia videochiamata (${currentThread.title})` press=doStartVideoCall
+                    testId="calls-start-video"
+                    flex=1
+                    min-height=38
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    font-size="max(13px, 0.8125rem)"
+                    font-weight=600
+                    border-radius=8
+                    background-color="light-dark(#1d4ed8, #3b82f6)"
+                    color="light-dark(#ffffff, #eff6ff)"
+                if call.callLogSummary != "":
+                  text call.callLogSummary font-size="max(12px, 0.75rem)"
+                    color="light-dark(#64748b, #94a3b8)"
+                    testId="call-log-summary"
+
+      else:
+        scroll flex=1 min-height=0 width="100%" max-width=1120 align-self="center":
+          column gap=12 padding-bottom=24:
+            column gap=6 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
+              text "Sicurezza E2EE & Vault Locale" font-size="max(16px, 1rem)"
+                font-weight=700
+                color="light-dark(#0f172a, #f8fafc)"
+              text `Utente: ${settings.displayName} · Dispositivo: ${settings.deviceId}` font-size="max(13px, 0.8125rem)"
+                color="light-dark(#334155, #cbd5e1)"
+                testId="settings-identity"
+              text `Storage: ${settings.vaultSummary}` font-size="max(13px, 0.8125rem)"
+                color="light-dark(#334155, #cbd5e1)"
+                testId="settings-vault"
+              text `Ciphersuite: ${settings.mlsCiphersuite}` font-size="max(12px, 0.75rem)"
+                color="light-dark(#64748b, #94a3b8)"
+              text `Safety Number: ${settings.safetyNumber}` font-size="max(12px, 0.75rem)"
+                color="light-dark(#0f766e, #5eead4)"
+                testId="settings-safety"
+
+            column gap=8 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
+              text "Endpoint Backend (Tailscale Funnel) & Cloudflare R2" font-size="max(16px, 1rem)"
+                font-weight=700
+                color="light-dark(#0f172a, #f8fafc)"
+              text `Server configurato: ${settings.serverUrl}` font-size="max(12px, 0.75rem)"
+                color="light-dark(#64748b, #94a3b8)"
+                testId="settings-server-current"
+              row gap=8:
+                input value=serverInput
+                  input=editServer
+                  placeholder="https://<node>.<tailnet>.ts.net"
+                  aria-label="URL server Telepathy"
+                  height=34
+                  padding-left=10
+                  padding-right=10
+                  border-radius=8
+                  flex=1
+                  min-width=0
+                  testId="settings-server-input"
+                button "Salva URL" press=doSaveServer
+                  testId="settings-save-server"
+                  min-height=34
+                  padding="0 12px"
+                  appearance="none"
+                  display="flex"
+                  align-items="center"
+                  justify-content="center"
+                  font-size="max(12px, 0.75rem)"
+                  font-weight=600
+                  border-radius=8
+                  background-color="light-dark(#0f766e, #14b8a6)"
+                  color="light-dark(#ffffff, #042f2e)"
+
+            column gap=6 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
+              text "Piano & Entitlements (Open-Core)" font-size="max(16px, 1rem)"
+                font-weight=700
+                color="light-dark(#0f172a, #f8fafc)"
+              text `Tier: ${settings.tierLabel} · ${settings.instanceModeLabel}` font-size="max(13px, 0.8125rem)"
+                font-weight=600
+                color="light-dark(#0f766e, #5eead4)"
+                testId="settings-tier"
+              text settings.entitlementLimits font-size="max(12px, 0.75rem)"
+                color="light-dark(#475569, #94a3b8)"
+                testId="settings-limits"
+
+            if settings.enableExternalDonations:
+              column gap=8 padding=16 border-radius=12 border="1px solid light-dark(#cbd5e1, #334155)" background-color="light-dark(#f8fafc, #172033)" testId="support-card":
+                row align-items="center" gap=8:
+                  text "Sostieni il progetto" font-size="max(16px, 1rem)"
+                    font-weight=700
+                    color="light-dark(#0f172a, #f8fafc)"
+                    flex=1
+                    testId="support-card-title"
+                  text (settings.supporterBadge ? "Supporter" : "Open-Core") font-size="max(11px, 0.6875rem)"
+                    font-weight=600
+                    padding="3px 8px"
+                    border-radius=12
+                    background-color="light-dark(#fce7f3, #500724)"
+                    color="light-dark(#be185d, #f9a8d4)"
+                    testId="support-badge"
+                text "Telepathy è gratuito e senza restrizioni nelle istanze private. Se apprezzi privacy E2EE, architettura offline-first e video istantaneo, puoi sostenere lo sviluppo su GitHub Sponsors." font-size="max(13px, 0.8125rem)"
+                  color="light-dark(#475569, #cbd5e1)"
+                row gap=8 align-items="center":
+                  link "Sostieni su GitHub Sponsors" href="https://github.com/sponsors/palexis246"
+                    testId="support-external-link"
+                  button "Simula modalità Store (flag OFF)" press=doToggleDonationsPreview
+                    testId="toggle-donations-flag"
+                    min-height=28
+                    padding="0 10px"
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    font-size="max(11px, 0.6875rem)"
+                    font-weight=600
+                    border-radius=6
+                    background-color="light-dark(#e2e8f0, #334155)"
+                    color="light-dark(#334155, #e2e8f0)"
+            else:
+              column gap=6 padding=14 border-radius=12 background-color="light-dark(#f1f5f9, #1e293b)" testId="support-store-hidden":
+                text `Donazioni esterne disattivate per compliance store (${settings.platformLabel}).` font-size="max(12px, 0.75rem)"
+                  color="light-dark(#64748b, #94a3b8)"
+                  testId="support-disabled-note"
+                button "Attiva anteprima flag ON" press=doToggleDonationsPreview
+                  testId="toggle-donations-flag"
+                  min-height=28
+                  padding="0 10px"
+                  appearance="none"
+                  display="flex"
+                  align-items="center"
+                  justify-content="center"
+                  font-size="max(11px, 0.6875rem)"
+                  font-weight=600
+                  border-radius=6
+                  background-color="light-dark(#e2e8f0, #334155)"
+                  color="light-dark(#334155, #e2e8f0)"

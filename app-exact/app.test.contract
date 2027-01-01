@@ -1,0 +1,60 @@
+test "offline-first compose, encrypted SQLCipher persistence across reload, sync, instant fMP4 seek, calls and support feature flag":
+  answer fetch "http://127.0.0.1:8080/v1/mls/groups/thr_family/messages" method POST with 200 {"message_id":"msg_1","server_seq":10,"deduplicated":false}
+  answer call "prepareEncryptedStream" with "avplayer-ready:blobs/demo-family-clip:segments=3:durationMs=4000"
+  answer call "seekSegment" with "avplayer-seek:blobs/demo-family-clip:seg=2/3"
+  answer call "playbackCapabilities" with "ios-avplayer-resource-loader:h264+hevc:zero-disk-plaintext"
+  answer call "startCallSession" with "ios-rtc-active:call-thr_family:cloudflare_realtime:video"
+  answer call "setCallControls" with "ios-rtc-controls:call-thr_family:muted=true:cam=true"
+  answer call "rotateSFrameKey" with "ios-sframe-rotated:call-thr_family:ep=4"
+  answer call "endCallSession" with "ios-rtc-ended:call-thr_family"
+
+  expect text "app-title" == "Telepathy"
+  expect text "e2ee-badge" == "E2EE · MLS"
+  expect text "active-thread-title" == "Famiglia"
+  expect text "outbox-count" == "In coda: 0"
+
+  tap "toggle-offline"
+  expect text "network-badge" == "Offline"
+
+  type "composer-input" "Messaggio scritto offline in aereo"
+  tap "btn-send"
+  expect text "outbox-count" == "In coda: 1"
+
+  reload
+  expect text "outbox-count" == "In coda: 1"
+
+  type "search-input" "aereo"
+  expect text "active-thread-title" == "Famiglia"
+  type "search-input" ""
+
+  tap "sync-now"
+  expect text "outbox-count" == "In coda: 0"
+
+  tap "video-play-msg_seed_2"
+  expect tree has "video-player-status"
+  expect text "native-media-status" == "avplayer-ready:blobs/demo-family-clip:segments=3:durationMs=4000"
+  tap "video-seek2-msg_seed_2"
+  expect text "native-media-status" == "avplayer-seek:blobs/demo-family-clip:seg=2/3"
+
+  tap "btn-attach-voice"
+  expect tree has "status-note"
+  tap "voice-play-msg_seed_3"
+  expect text "voice-play-msg_seed_3" == "Pausa"
+
+  tap "btn-video-call"
+  expect tree has "call-active-title"
+  expect tree has "call-sframe-meta"
+  tap "call-btn-mute"
+  expect text "call-mic-state" == "Microfono disattivato"
+  tap "call-btn-ratchet"
+  tap "call-btn-end"
+  expect tree has "calls-idle-title"
+
+  tap "tab-settings"
+  expect text "settings-tier" == "Tier: Community · Istanza Privata — Senza Restrizioni"
+  expect tree has "support-card"
+  expect text "support-card-title" == "Sostieni il progetto"
+  tap "toggle-donations-flag"
+  expect tree has "support-store-hidden"
+  expect tree missing "support-card"
+  expect no failures

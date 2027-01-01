@@ -1,0 +1,5 @@
+module:
+  async startCallSession(callId: string, provider: string, sframeKeyFingerprint: string, withVideo: bool) -> string
+  async rotateSFrameKey(callId: string, nextEpoch: number, sframeKeyFingerprint: string) -> string
+  async setCallControls(callId: string, muted: bool, cameraOn: bool) -> string
+  async endCallSession(callId: string) -> string

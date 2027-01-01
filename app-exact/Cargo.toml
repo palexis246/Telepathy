@@ -1,0 +1,18 @@
+[dependencies]
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+telepathy-crypto = { path = "../core-rust/crates/telepathy-crypto", default-features = false }
+telepathy-entitlements = { path = "../core-rust/crates/telepathy-entitlements" }
+telepathy-protocol = { path = "../core-rust/crates/telepathy-protocol" }
+telepathy-storage = { path = "../core-rust/crates/telepathy-storage", default-features = false }
+telepathy-sync = { path = "../core-rust/crates/telepathy-sync" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+telepathy-crypto = { path = "../core-rust/crates/telepathy-crypto", features = ["mls-native"] }
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+telepathy-storage = { path = "../core-rust/crates/telepathy-storage", features = ["sqlcipher"] }
