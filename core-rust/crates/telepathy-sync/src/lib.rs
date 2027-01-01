@@ -247,7 +247,7 @@ mod tests {
             })
             .unwrap();
 
-        let engine = SyncEngine::new(store, "usr_piero", "Piero", "mac");
+        let engine = SyncEngine::new(store, "usr_alex", "Alex", "dev1");
         let msg = engine
             .queue_text_message(&"thr_1".into(), "Arrivo tra 5 minuti", "Y3Q=".into(), 1_000, None)
             .unwrap();

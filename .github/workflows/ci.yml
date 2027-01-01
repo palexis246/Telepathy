@@ -1,0 +1,41 @@
+name: CI & Security Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-core-and-server:
+    name: Rust Core, WASM, Backend & Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Ensure WebAssembly target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Test core-rust workspace
+        run: cargo test --manifest-path core-rust/Cargo.toml --workspace
+
+      - name: Verify core-rust wasm32 build
+        run: cargo check --manifest-path core-rust/Cargo.toml -p telepathy-core --no-default-features --features wasm --target wasm32-unknown-unknown
+
+      - name: Test server-rust integration and security suite
+        run: cargo test --manifest-path server-rust/Cargo.toml
+
+      - name: Repository secret and hygiene check
+        run: |
+          if git ls-files | grep -E '(^|/)\.env$|\.(pem|key|p8|p12|jks|keystore|sqlcipher)$'; then
+            echo "Sensitive artifact tracked in git!" >&2
+            exit 1
+          fi
+          if grep -RInE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]+\.[0-9]+' core-rust server-rust app-exact infra docs README.md; then
+            echo "Potential private key or private network address detected!" >&2
+            exit 1
+          fi

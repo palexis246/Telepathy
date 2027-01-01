@@ -13,9 +13,9 @@ Private, offline-first, end-to-end encrypted messaging and high-performance vide
 
 - **True End-to-End Encryption (E2EE):** Built around Messaging Layer Security (OpenMLS, IETF RFC 9420) for multi-device 1:1 and group messaging with logarithmic TreeKEM key updates, forward secrecy, post-compromise security, and 60-digit Safety Numbers.
 - **100% Offline-First Local State:** Every message, thread, full-text search index, and outbox queue lives in an encrypted local vault (`SQLCipher` with OS Keychain/Keystore custody on native targets; `XChaCha20-Poly1305` encrypted OPFS on Web) as the single source of truth for the UI.
-- **Instant Encrypted Video Pipeline:** Fragmented MP4 (CMAF) split into `init` + media segments, encrypted independently per segment with `XChaCha20-Poly1305` (AAD-bound to object ID and segment order), stored as a single Cloudflare R2 object via short-lived SigV4 presigned URLs for sub-300 ms startup and instant `Range` seeking with zero Mac mini disk usage.
+- **Instant Encrypted Video Pipeline:** Fragmented MP4 (CMAF) split into `init` + media segments, encrypted independently per segment with `XChaCha20-Poly1305` (AAD-bound to object ID and segment order), stored as a single S3-compatible object (Cloudflare R2 default) via short-lived SigV4 presigned URLs for sub-300 ms startup and instant `Range` seeking with zero backend host disk usage.
 - **E2EE Real-Time Calls & Live Video:** Decoupled WebRTC media plane (Cloudflare Realtime Anycast SFU/TURN default, LiveKit drop-in alternative) protected with SFrame keys exported directly from OpenMLS group epochs.
-- **Zero-Port Self-Hosted Backend:** Lightweight Rust (`Axum`) API, WebSocket hub, and MLS Delivery Service built for an always-on Apple Silicon Mac mini behind Tailscale Funnel (zero open router ports, zero end-user VPN), backed by ARM64 PostgreSQL 17 and Valkey 8.
+- **Zero-Port Self-Hosted Backend:** Lightweight Rust (`Axum`) API, one-time-ticket WebSocket hub, Argon2id authentication, and MLS Delivery Service built for any always-on ARM64/Linux self-hosted node behind an HTTPS reverse tunnel (zero open router ports, zero end-user VPN), backed by PostgreSQL 17 and Valkey 8.
 - **Open-Core Ready:** Server-signed Ed25519 Tier/Entitlements (`Community`, `Supporter`, `Pro`, `Team`) defaulting to `private_unrestricted` mode with zero paywalls on private instances.
 
 ## Repository Layout
@@ -35,7 +35,7 @@ Private, offline-first, end-to-end encrypted messaging and high-performance vide
 │   └── modules/
 │       ├── media-player/            # Encrypted fMP4 playback providers (Swift, Kotlin, Web MSE, Rust)
 │       └── rtc-call/                # WebRTC + SFrame call providers (Swift, Kotlin, Web, Rust)
-├── infra/              # Apple Silicon ARM64 Docker Compose (PostgreSQL 17 + Valkey 8), Tailscale & R2 scripts
+├── infra/              # Self-hosted Docker Compose (PostgreSQL 17 + Valkey 8), tunnel & object-storage scripts
 └── docs/               # Architecture Decision Records
 ```
 
@@ -57,7 +57,7 @@ cargo test --manifest-path server-rust/Cargo.toml
 docker compose -f infra/docker-compose.yml up -d
 ```
 
-See [infra/DEPLOYMENT.md](infra/DEPLOYMENT.md) for full Apple Silicon Mac mini, Tailscale Funnel, and Cloudflare R2 setup instructions.
+See [infra/DEPLOYMENT.md](infra/DEPLOYMENT.md) for full self-hosted node, HTTPS tunnel, and object storage setup instructions.
 
 ### 3. Cross-Platform Client (Expo Exact)
 
@@ -72,7 +72,7 @@ exact dev web --release
 
 ## Security & Secret Hygiene
 
-This repository is public. Never commit `.env` files, signing keys, certificates, local SQLCipher databases, Tailscale private addresses, or cloud credentials. All runtime settings are injected strictly via environment variables documented in [`.env.example`](.env.example).
+This repository is public. Never commit `.env` files, signing keys, certificates, local encrypted databases, private network addresses, or cloud credentials. All runtime settings are injected strictly via environment variables documented in [`.env.example`](.env.example). See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability disclosure policy.
 
 ## Licensing
 

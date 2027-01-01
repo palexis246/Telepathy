@@ -2,7 +2,7 @@
 
 **Status:** Accepted  
 **Target Platforms:** iOS, Android, macOS, Web (Tier-1); Linux, Windows (Tier-2)  
-**Hosting Model:** Self-hosted Apple Silicon Mac mini behind Tailscale Funnel + Cloudflare R2 (zero local media storage)
+**Hosting Model:** Self-hosted ARM64/Linux node behind HTTPS reverse tunnel + S3-compatible object storage (zero local media storage)
 **Licensing Model:** Hybrid Open-Core (`Apache-2.0` for `core-rust/`, `AGPL-3.0-or-later` for `server-rust/` and `app-exact/`)
 
 ---
@@ -16,8 +16,8 @@ Telepathy is a private, multi-platform messaging and video communication system 
 1. **Maximum End-to-End Encryption (E2EE):** Messages, attachments, thumbnails, and real-time audio/video must be encrypted on client devices. The backend and storage providers must act strictly as blind relays and encrypted blob stores.
 2. **100% Offline-First:** The encrypted local database on each client is the single source of truth for the UI. Composing, browsing history, searching, and queuing media must work without connectivity and synchronize automatically upon reconnection.
 3. **Instant Async Video & High-Performance Real-Time Media:** In-chat videos must begin playing immediately with scrubbing/seeking without waiting for full downloads; 1:1 and group calls must be low-latency and end-to-end encrypted.
-4. **Zero Open Router Ports & Zero End-User VPN:** The backend runs on an always-on Apple Silicon Mac mini exposed strictly via Tailscale Funnel. End users connect over standard HTTPS/WSS without installing Tailscale.
-5. **Zero Media Storage on Mac mini:** Encrypted media blobs must never be written to the host disk or proxied through the backend. Clients upload and download directly to/from Cloudflare R2 using short-lived presigned URLs.
+4. **Zero Open Router Ports & Zero End-User VPN:** The backend runs on an always-on self-hosted node exposed strictly via an HTTPS reverse tunnel (e.g., Tailscale Funnel). End users connect over standard HTTPS/WSS without installing a VPN.
+5. **Zero Media Storage on Backend Host:** Encrypted media blobs must never be written to the host disk or proxied through the backend. Clients upload and download directly to/from S3-compatible object storage (Cloudflare R2) using short-lived presigned URLs.
 6. **Public Repository Hygiene & Open-Core Readiness:** Zero secrets, private IPs, or personal domains in Git; clean tier/entitlement abstraction unrestricted on private instances; store-compliant donation UI gated by platform flags.
 
 ---
@@ -82,8 +82,8 @@ Direct inspection of `exact.expo.dev` documentation confirms several capabilitie
 
 **Adopt OpenMLS (`openmls` v0.10, IETF RFC 9420)** as the sole messaging E2EE layer for both 1:1 and group conversations.
 
-- **Ciphersuite:** `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519` (fast constant-time software execution across ARM64 mobile, Apple Silicon, and WASM; structured behind a versioned envelope for future hybrid PQ-MLS upgrades).
-- **Commit Serialization:** MLS requires strict linear ordering of epoch `Commit` messages. Because the Delivery Service runs on a single PostgreSQL instance on the Mac mini, enforcing atomic monotonic epochs (`epoch = expected_epoch + 1` inside a row-locked transaction) is simple, deterministic, and race-free.
+- **Ciphersuite:** `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519` (fast constant-time software execution across ARM64 mobile, desktop, and WASM; structured behind a versioned envelope for future hybrid PQ-MLS upgrades).
+- **Commit Serialization:** MLS requires strict linear ordering of epoch `Commit` messages. Because the Delivery Service runs on a single PostgreSQL instance on the backend host, enforcing atomic monotonic epochs (`epoch = expected_epoch + 1` inside a row-locked transaction) is simple, deterministic, and race-free.
 - **Custom Provider Architecture:** Implement `TelepathyMlsProvider` over `openmls_traits`:
   - `OpenMlsCrypto`: pure Rust (`chacha20poly1305`, `ed25519-dalek`, `x25519-dalek`, `hkdf`, `sha2`).
   - `OpenMlsRand`: delegates to OS CSPRNG on native and `exact_app::random_bytes()` on Exact/WASM (zero JS imports).
@@ -116,7 +116,7 @@ Direct inspection of `exact.expo.dev` documentation confirms several capabilitie
    - Concatenate `[Enc(init) | Enc(seg_0) | Enc(seg_1) | ...]` into a single opaque R2 key `blobs/<ulid>`.
    - Store the compact segment byte-offset table, `media_key`, `object_id`, SHA-256 digest, duration, dimensions, and an inline encrypted BlurHash/WebP micro-thumbnail (<16 KB) inside the E2EE MLS message payload.
    - Upload directly from client to R2 via a short-lived presigned `PUT` URL (or S3 Multipart Upload for objects >50 MiB; R2 supports up to 5 GiB single-part / 4.995 TiB multipart).
-   - **Zero bytes touch Mac mini disk or Tailscale Funnel bandwidth.**
+   - **Zero bytes touch the backend host disk or reverse-tunnel bandwidth.**
 4. **On-the-Fly Decrypted Playback (No Plaintext Disk Writes):**
    - **iOS / macOS:** Custom `AVAssetResourceLoaderDelegate` inside `modules/media-player` translating `AVPlayer` byte ranges into encrypted segment `Range` fetches, decrypting in Rust/memory, and streaming decrypted fMP4 bytes directly to hardware `AVPlayer`.
    - **Android:** Custom Media3 `DataSource.Factory` inside `modules/media-player` pulling encrypted ranges from R2 (with optional encrypted disk cache), decrypting in memory, and feeding hardware Media3/ExoPlayer.
@@ -134,9 +134,9 @@ Research and official Tailscale documentation confirm two hard limits of **Tails
 1. **No Public Inbound UDP:** Funnel exposes only TCP/HTTPS traffic on ports `443`, `8443`, and `10000`. WebRTC ICE/DTLS/SRTP media requires UDP (or TURN over UDP/TCP/TLS).
 2. **Undocumented Relay Bandwidth Caps:** Tailscale explicitly positions Funnel as *"a funnel, not a hose"* with throttled relay bandwidth unsuitable for continuous real-time video streams or an SFU.
 
-Consequently, **hosting a LiveKit SFU or Coturn media relay behind Tailscale Funnel on the Mac mini is not viable.** The signaling/control plane MUST be decoupled from the real-time media plane.
+Consequently, **hosting a LiveKit SFU or Coturn media relay behind an HTTPS-only reverse tunnel on the self-hosted node is not viable.** The signaling/control plane MUST be decoupled from the real-time media plane.
 
-### Options Evaluated (Zero Open Ports on Mac mini, Zero VPN for Users)
+### Options Evaluated (Zero Open Ports on Host, Zero VPN for Users)
 
 | Dimension | Cloudflare Realtime (TURN + SFU) + SFrame **(Recommended Default)** | LiveKit Cloud (Managed SFU + Native SFrame SDKs) | Self-Hosted LiveKit + Coturn on Small VPS (~€4–5/mo) |
 | :--- | :--- | :--- | :--- |
@@ -150,7 +150,7 @@ Consequently, **hosting a LiveKit SFU or Coturn media relay behind Tailscale Fun
 
 **Decouple signaling from media and adopt an abstract `RtcTransportProvider` with Cloudflare Realtime (TURN + SFU) as the default provider and LiveKit as a drop-in alternative.**
 
-- **Signaling & Authorization (Mac mini via Tailscale Funnel):** Lightweight JSON/WebSocket signaling (`/v1/ws` and `/v1/rtc/credentials`), call invitations, and ephemeral TURN/SFU session token minting stay on the Axum backend (negligible bandwidth, pure HTTPS/WSS).
+- **Signaling & Authorization (Self-Hosted Node via HTTPS Tunnel):** Lightweight JSON/WebSocket signaling (`/v1/ws/ticket`, `/v1/ws`, and `/v1/rtc/calls`), call invitations, and ephemeral TURN/SFU session token minting stay on the Axum backend (negligible bandwidth, pure HTTPS/WSS).
 - **1:1 Calls:** Direct P2P WebRTC using free `stun.cloudflare.com:3478`, falling back seamlessly to **Cloudflare Realtime TURN** (UDP `3478`/`443`, TCP/TLS `443`/`5349`) for strict symmetric NATs.
 - **Group Calls & Live Video:** **Cloudflare Realtime SFU** (or **LiveKit Cloud / Self-Hosted** when `RTC_PROVIDER=livekit`).
 - **SFrame E2EE Key Derivation:** Derive per-participant SFrame media keys directly from the active conversation's OpenMLS epoch exporter:
@@ -179,17 +179,17 @@ Consequently, **hosting a LiveKit SFU or Coturn media relay behind Tailscale Fun
 - The UI renders strictly from `LocalStore` streams (`Sending -> Sent -> Delivered -> Read` / `Queued Offline`).
 - On reconnect, the sync worker drains `outbox_queue` with exponential backoff and replays server inbox events strictly after `last_acked_seq`, guaranteeing zero lost or duplicate messages across crashes, airplane mode, or flaky mobile links.
 
-### Backend Stack on Apple Silicon Mac mini
+### Backend Stack on Self-Hosted Node
 
 | Component | Choice | Alternatives Considered | Rationale |
 | :--- | :--- | :--- | :--- |
-| **API & Signaling Server** | **Rust Axum v0.8.9 + Tokio + SQLx** | Go Fiber/Chi, Node/Bun Fastify | Shares exact protocol/schema/crypto types with `core-rust/`; minimal RAM/CPU footprint on Apple Silicon; predictable tail latency |
+| **API & Signaling Server** | **Rust Axum v0.8.9 + Tokio + SQLx** | Go Fiber/Chi, Node/Bun Fastify | Shares exact protocol/schema/crypto types with `core-rust/`; minimal RAM/CPU footprint on ARM64/x86_64; predictable tail latency |
 | **Primary Database** | **PostgreSQL 17 (ARM64 Docker)** | Embedded SQLite WAL | True MVCC concurrent writes, atomic row-level locks for MLS epoch ordering, `JSONB`, clean backup/restore via `pg_dump` |
 | **Ephemeral Pub/Sub & Cache** | **Valkey 8 (ARM64 Docker)** | Redis 7/8, Postgres `LISTEN/NOTIFY` | 100% BSD-3-Clause open-source drop-in Redis replacement (no RSALv2/SSPL license conflict for Open-Core); fast presence, typing, rate limiting, WS fan-out |
-| **Public Ingress** | **Tailscale Funnel (HTTPS 443 -> `127.0.0.1:8080`)** | Cloudflare Tunnel (`cloudflared`), Router Port Forward | Explicitly matches zero-port / zero-VPN constraint; native macOS daemon; automatic TLS certificates |
-| **Media Object Storage** | **Cloudflare R2 (S3 SigV4 Presigned URLs)** | Backblaze B2, MinIO on Mac mini | `$0` egress, ~$0.0185/GB-mo storage (10 GB free/mo), 100 Gbps throughput, zero Mac mini disk I/O, CORS support for Web |
+| **Public Ingress** | **HTTPS Reverse Tunnel (Tailscale Funnel -> `127.0.0.1:8080`)** | Cloudflare Tunnel (`cloudflared`), Router Port Forward | Explicitly matches zero-port / zero-VPN constraint; automatic TLS certificates |
+| **Media Object Storage** | **Cloudflare R2 (S3 SigV4 Presigned URLs)** | Backblaze B2, Self-hosted MinIO | `$0` egress, ~$0.0185/GB-mo storage (10 GB free/mo), 100 Gbps throughput, zero backend host disk I/O, CORS support for Web |
 
-*Note on Backend Host Storage:* PostgreSQL stores only user accounts, public KeyPackages, MLS group epoch metadata, temporary encrypted message envelopes (pruned once acknowledged by all recipient devices or upon TTL expiry), and R2 object metadata pointers. No media payloads ever touch the Mac mini filesystem.
+*Note on Backend Host Storage:* PostgreSQL stores only user accounts, public KeyPackages, MLS group epoch metadata, temporary encrypted message envelopes (pruned once acknowledged by all recipient devices or upon TTL expiry), and object metadata pointers. No media payloads ever touch the backend filesystem.
 
 ---
 
@@ -220,20 +220,9 @@ Telepathy uses a hybrid Open-Core licensing model:
 
 ---
 
-## 8. Local Environment Audit (Apple Silicon macOS)
+## 8. Security Hardening Summary
 
-Checked on current development host (`arm64`, macOS 27.3):
-
-| Tool | Status | Notes |
-| :--- | :--- | :--- |
-| `git` & `gh` | Installed | Authenticated as `palexis246`; Git author verified (`Piero Tupone`) |
-| `node` / `npm` | Installed | `v26.15.1` |
-| `docker` | Installed | Ready for ARM64 PostgreSQL 17 + Valkey 8 |
-| `tailscale` | Installed | `v1.106.7` |
-| `xcodebuild` / `java` | Installed | Command Line Tools present; verify full Xcode selection before iOS Simulator builds |
-| `rustup` / `rustc` / `cargo` | **Missing** | Needed in Phase 2 (+ targets `aarch64-apple-ios-sim`, `aarch64-linux-android`, `wasm32-unknown-unknown`) |
-| `bun` | **Missing** | Required by `expo/exact` build toolchain |
-| `exact` CLI | **Missing** | Built from pinned `github.com/expo/exact` checkout in Phase 2 |
+See [SECURITY.md](../SECURITY.md) for the full threat model and implemented controls: Argon2id password hashing with anti-enumeration checks, constant-time invite verification, strict HS256 JWT header pinning, single-use 30-second WebSocket connection tickets, fail-closed client AEAD decryption, CSPRNG-only per-group and per-media key derivation, bounded endpoint rate limiting, and hardened HTTP security headers.
 
 ---
 

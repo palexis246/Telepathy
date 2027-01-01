@@ -1,4 +1,4 @@
-# Apple Silicon (ARM64) optimized backing services for Telepathy.
+# Self-hosted backing services for Telepathy (PostgreSQL 17 + Valkey 8).
 # All ports bind strictly to 127.0.0.1 — never expose DB or cache publicly.
 # Copy ../.env.example to ../.env and set strong credentials before starting.
 

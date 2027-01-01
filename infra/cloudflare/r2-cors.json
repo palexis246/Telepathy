@@ -1,7 +1,7 @@
 [
   {
     "AllowedOrigins": [
-      "https://your-node.your-tailnet.ts.net",
+      "https://chat.example.com",
       "http://127.0.0.1:8765"
     ],
     "AllowedMethods": [

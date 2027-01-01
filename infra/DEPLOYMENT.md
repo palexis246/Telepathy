@@ -1,9 +1,9 @@
-# Mac mini Apple Silicon Deployment Guide
+# Self-Hosted Node Deployment Guide
 
-This guide describes how to run the Telepathy backend on an always-on Apple Silicon Mac mini with:
+This guide describes how to run the Telepathy backend on an always-on self-hosted ARM64/x86_64 node with:
 
-- Zero open router ports and zero end-user VPNs (via **Tailscale Funnel**)
-- Zero media files stored on the Mac mini disk (direct client transfers to **Cloudflare R2**)
+- Zero open router ports and zero end-user VPNs (via an HTTPS reverse tunnel such as **Tailscale Funnel** or **Cloudflare Tunnel**)
+- Zero media files stored on the backend host disk (direct client transfers to S3-compatible storage such as **Cloudflare R2**)
 - Low-latency encrypted real-time calls (via **Cloudflare Realtime** TURN/SFU or **LiveKit**)
 
 ---
@@ -83,13 +83,13 @@ All media frames are encrypted client-side using SFrame keys derived from OpenML
    ```
 3. Verify external health over HTTPS:
    ```sh
-   curl -fsSL https://<your-node>.<your-tailnet>.ts.net/healthz
+   curl -fsSL https://chat.example.com/healthz
    ```
 
 ---
 
-## 6. macOS Always-On Checklist
+## 6. Always-On Host Hardening Checklist
 
-- Enable automatic restart after power failure (`sudo pmset -a autorestart 1`) and disable sleep (`sudo pmset -a sleep 0 displaysleep 10`).
-- Schedule encrypted `pg_dump` backups outside the repository (e.g. Time Machine or encrypted external drive).
-- Keep Tailscale Funnel restricted solely to `127.0.0.1:8080`.
+- Configure automatic service supervision (systemd / launchd) and power-loss auto-restart on the host.
+- Schedule encrypted `pg_dump` backups outside the repository on separate encrypted storage.
+- Keep tunnel ingress restricted solely to `127.0.0.1:8080`, never exposing PostgreSQL (`5432`) or Valkey (`6379`) beyond loopback.

@@ -689,7 +689,7 @@ mod tests {
                 id: "msg_001".into(),
                 thread_id: "thr_family".into(),
                 sender_id: "usr_me".into(),
-                sender_name: "Piero".into(),
+                sender_name: "Alex".into(),
                 is_mine: true,
                 kind: MessageKind::Text,
                 body: "Cena domenica ore 20 con video delle vacanze".into(),

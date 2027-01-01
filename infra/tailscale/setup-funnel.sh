@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Configure Tailscale Funnel on macOS Apple Silicon to expose ONLY the local
+# Configure Tailscale Funnel on a self-hosted node to expose ONLY the local
 # Telepathy Axum API/WebSocket server on public HTTPS (443) with zero open
 # router ports and zero end-user VPN requirements.
 
@@ -35,4 +35,4 @@ tailscale funnel status
 
 echo ""
 echo "Note: Update PUBLIC_BASE_URL and PUBLIC_WS_URL in .env to match your"
-echo "assigned https://<node>.<tailnet>.ts.net address."
+echo "assigned HTTPS host address."
