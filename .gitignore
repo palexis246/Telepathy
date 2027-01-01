@@ -1,0 +1,114 @@
+# ==============================================================================
+# Secrets, Credentials, Keys & Certificates (NEVER COMMIT)
+# ==============================================================================
+.env
+.env.*
+!.env.example
+*.env.local
+
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+*.jks
+*.keystore
+*.mobileprovision
+*.provisionprofile
+AuthKey_*.p8
+google-services.json
+GoogleService-Info.plist
+service-account*.json
+secrets/
+.secrets/
+certs/
+
+# ==============================================================================
+# Local Databases & Encrypted Stores
+# ==============================================================================
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlcipher
+*.rdb
+pgdata/
+redis-data/
+valkey-data/
+data/local/
+
+# ==============================================================================
+# Local Private Tooling & OS Metadata
+# ==============================================================================
+.agents/
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+
+# ==============================================================================
+# Rust / Cargo / WASM
+# ==============================================================================
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+pkg/
+wasm-pack.log
+
+# ==============================================================================
+# Node / Bun / Expo Exact / Frontend Builds
+# ==============================================================================
+node_modules/
+.exact/
+dist/
+build/
+out/
+.turbo/
+.cache/
+*.tsbuildinfo
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# ==============================================================================
+# Mobile & Desktop Native Build Artifacts
+# ==============================================================================
+*.ipa
+*.xcarchive
+*.dSYM
+*.dSYM.zip
+*.apk
+*.aab
+*.ap_
+*.dex
+*.dmg
+*.pkg
+*.AppImage
+*.deb
+*.msi
+*.exe
+*.zip
+Pods/
+DerivedData/
+.gradle/
+local.properties
+*.xcuserdata/
+
+# ==============================================================================
+# Docker & Infrastructure Overrides
+# ==============================================================================
+infra/docker-compose.override.yml
+infra/.env
+infra/tailscale/state/
+infra/backups/
