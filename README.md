@@ -2,48 +2,90 @@
 
 [![Architecture](https://img.shields.io/badge/architecture-offline--first%20%7C%20E2EE-0f766e.svg)](docs/ARCHITECTURE_DECISIONS.md)
 [![Crypto](https://img.shields.io/badge/E2EE-MLS%20RFC%209420%20%2B%20SFrame-1d4ed8.svg)](docs/ARCHITECTURE_DECISIONS.md)
-[![Core](https://img.shields.io/badge/core-Rust%20%2F%20WASM-ea580c.svg)](docs/ARCHITECTURE_DECISIONS.md)
-[![Storage](https://img.shields.io/badge/media-Cloudflare%20R2%20Zero--Egress-f97316.svg)](docs/ARCHITECTURE_DECISIONS.md)
+[![Core](https://img.shields.io/badge/core-Rust%20%2F%20WASM-ea580c.svg)](core-rust/Cargo.toml)
+[![Storage](https://img.shields.io/badge/media-Cloudflare%20R2%20Zero--Egress-f97316.svg)](infra/DEPLOYMENT.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20%2F%20AGPL--3.0-475569.svg)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/sponsor-GitHub%20Sponsors-ea4aaa.svg?logo=githubsponsors)](https://github.com/sponsors/palexis246)
 
 Private, offline-first, end-to-end encrypted messaging and high-performance video communication platform designed for personal, family, and self-hosted deployments across iOS, Android, macOS, Web, and Desktop.
 
 ## Key Capabilities
 
-- **True End-to-End Encryption (E2EE):** Built around Messaging Layer Security (MLS, IETF RFC 9420) for multi-device 1:1 and group messaging with logarithmic TreeKEM key updates, forward secrecy, and post-compromise security.
-- **100% Offline-First Local State:** Every message, thread, and synchronization queue lives in an encrypted local store (SQLCipher on native devices backed by OS hardware keychains; encrypted OPFS on Web) as the single source of truth for the UI.
-- **Instant Encrypted Video Pipeline:** Hardware-compressed fragmented MP4 (fMP4) encrypted per segment with authenticated encryption (XChaCha20-Poly1305) and streamed directly from Cloudflare R2 via short-lived presigned URLs for immediate playback and seeking without touching backend disk storage.
-- **E2EE Real-Time Calls & Live Video:** Low-latency WebRTC audio/video protected at the frame layer with SFrame keys derived from MLS epochs, decoupled from the signaling server so self-hosted backends need zero open router ports.
-- **Self-Hosted Zero-Port Backend:** Lightweight Rust (Axum) API and MLS Delivery Service designed to run on an always-on Apple Silicon Mac mini behind Tailscale Funnel, paired with PostgreSQL, Valkey, and zero-egress Cloudflare R2 storage.
-- **Open-Core Entitlements Ready:** Clean server-signed tier and capability abstraction (`Community`, `Supporter`, `Pro`, `Team`), defaulting to unrestricted access on private instances.
+- **True End-to-End Encryption (E2EE):** Built around Messaging Layer Security (OpenMLS, IETF RFC 9420) for multi-device 1:1 and group messaging with logarithmic TreeKEM key updates, forward secrecy, post-compromise security, and 60-digit Safety Numbers.
+- **100% Offline-First Local State:** Every message, thread, full-text search index, and outbox queue lives in an encrypted local vault (`SQLCipher` with OS Keychain/Keystore custody on native targets; `XChaCha20-Poly1305` encrypted OPFS on Web) as the single source of truth for the UI.
+- **Instant Encrypted Video Pipeline:** Fragmented MP4 (CMAF) split into `init` + media segments, encrypted independently per segment with `XChaCha20-Poly1305` (AAD-bound to object ID and segment order), stored as a single Cloudflare R2 object via short-lived SigV4 presigned URLs for sub-300 ms startup and instant `Range` seeking with zero Mac mini disk usage.
+- **E2EE Real-Time Calls & Live Video:** Decoupled WebRTC media plane (Cloudflare Realtime Anycast SFU/TURN default, LiveKit drop-in alternative) protected with SFrame keys exported directly from OpenMLS group epochs.
+- **Zero-Port Self-Hosted Backend:** Lightweight Rust (`Axum`) API, WebSocket hub, and MLS Delivery Service built for an always-on Apple Silicon Mac mini behind Tailscale Funnel (zero open router ports, zero end-user VPN), backed by ARM64 PostgreSQL 17 and Valkey 8.
+- **Open-Core Ready:** Server-signed Ed25519 Tier/Entitlements (`Community`, `Supporter`, `Pro`, `Team`) defaulting to `private_unrestricted` mode with zero paywalls on private instances.
 
-## Planned Repository Layout
+## Repository Layout
 
 ```text
 .
-├── core-rust/     # Shared Rust core (MLS E2EE, SQLCipher/OPFS storage, outbox sync, media crypto, entitlements)
-├── app-exact/     # Cross-platform client (Contract UI, app.rs bridge, app-owned native modules)
-├── server-rust/   # Axum backend (auth, WebSocket sync, MLS Delivery Service, R2 presigning, RTC signaling)
-├── infra/         # Apple Silicon Docker Compose (PostgreSQL, Valkey) and Tailscale Funnel / R2 deployment guides
-└── docs/          # Architecture decision records and operational runbooks
+├── core-rust/          # Apache-2.0 shared Rust/WASM core workspace
+│   └── crates/
+│       ├── telepathy-protocol/      # Canonical wire DTOs & domain types
+│       ├── telepathy-entitlements/  # Open-Core tiers, Ed25519 offline tokens, platform flags
+│       ├── telepathy-crypto/        # OpenMLS RFC 9420, SFrame E2EE, encrypted fMP4/voice pipeline
+│       ├── telepathy-storage/       # SQLCipher (FTS5/WAL) + portable XChaCha20 OPFS/file vault
+│       ├── telepathy-sync/          # Offline-first outbox/inbox engine with exponential backoff
+│       └── telepathy-core/          # Unified cross-platform client facade
+├── server-rust/        # AGPL-3.0 Axum backend (MLS DS, R2 SigV4 presigner, RTC signaling, WS hub)
+├── app-exact/          # AGPL-3.0 Expo Exact client (Contract UI, app.rs bridge, app-owned native modules)
+│   └── modules/
+│       ├── media-player/            # Encrypted fMP4 playback providers (Swift, Kotlin, Web MSE, Rust)
+│       └── rtc-call/                # WebRTC + SFrame call providers (Swift, Kotlin, Web, Rust)
+├── infra/              # Apple Silicon ARM64 Docker Compose (PostgreSQL 17 + Valkey 8), Tailscale & R2 scripts
+└── docs/               # Architecture Decision Records
 ```
 
-## Documentation
+## Quickstart & Verification
 
-- [Architecture Decisions & Technology Evaluation](docs/ARCHITECTURE_DECISIONS.md)
-- Configuration template: [`.env.example`](.env.example)
+### 1. Core Library (Native + WASM)
+
+```sh
+cargo test --manifest-path core-rust/Cargo.toml --workspace
+cargo check --manifest-path core-rust/Cargo.toml -p telepathy-core --no-default-features --features wasm --target wasm32-unknown-unknown
+```
+
+### 2. Backend Server (Axum + PostgreSQL + Valkey + R2 + Tailscale Funnel)
+
+```sh
+cp .env.example .env
+chmod 600 .env
+cargo test --manifest-path server-rust/Cargo.toml
+docker compose -f infra/docker-compose.yml up -d
+```
+
+See [infra/DEPLOYMENT.md](infra/DEPLOYMENT.md) for full Apple Silicon Mac mini, Tailscale Funnel, and Cloudflare R2 setup instructions.
+
+### 3. Cross-Platform Client (Expo Exact)
+
+```sh
+cd app-exact
+exact check web && exact check ios && exact check macos && exact check android && exact check linux && exact check windows
+exact test
+exact dev web
+```
 
 ## Security & Secret Hygiene
 
-This repository is public. Never commit `.env` files, private keys, signing certificates, local databases, Tailscale private addresses, or cloud credentials. All runtime configuration is injected via environment variables documented in [`.env.example`](.env.example).
+This repository is public. Never commit `.env` files, signing keys, certificates, local SQLCipher databases, Tailscale private addresses, or cloud credentials. All runtime settings are injected strictly via environment variables documented in [`.env.example`](.env.example).
+
+## Licensing
+
+Telepathy uses a hybrid Open-Core model (see [LICENSE](LICENSE)):
+
+- `core-rust/` — **Apache License 2.0**
+- `server-rust/`, `app-exact/`, and `infra/` — **GNU AGPL-3.0-or-later**
 
 ## Support & Sponsorship
 
-Telepathy is developed in the open with a focus on privacy, self-hosting simplicity, and native performance. Private and personal instances run without paywalls or feature nags.
+Telepathy is developed in the open with a focus on privacy, self-hosting simplicity, and native speed. Personal and family instances operate without restrictions or paywalls.
 
-If you find this project useful and want to support ongoing development, infrastructure testing, and cross-platform maintenance:
+If you want to support ongoing cross-platform engineering and maintenance:
 
 - **GitHub Sponsors:** [github.com/sponsors/palexis246](https://github.com/sponsors/palexis246)
-- **Spread the word:** Star the repository, open issues with reproducible diagnostics, or contribute pull requests.
+- **Contribute:** Star the repository, report reproducible bugs, or submit pull requests.
 
-> Support links inside mobile store builds are controlled by a platform feature flag (`ENABLE_EXTERNAL_DONATIONS`) to ensure full compliance with App Store and Google Play policies.
+> External support links in mobile builds are controlled by the `ENABLE_EXTERNAL_DONATIONS` platform feature flag (enabled on Web/Desktop Direct, disabled by default on App Store / Google Play builds).
