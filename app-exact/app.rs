@@ -1,13 +1,13 @@
 //! Expo Exact `app.rs` native + WebAssembly bridge to `core-rust` and `server-rust`.
 //!
-//! - Native hosts (macOS, Linux, Windows, `exact test`):
-//!   `SqlCipherStore` (AES-256-CBC + HMAC-SHA512 + FTS5) keyed from OS hardware vault
-//!   (`exact_app::secrets`) + OpenMLS RFC 9420 KeyPackage generation.
-//! - Mobile hosts (iOS, Android):
-//!   `OpfsEncryptedStore<FileBlobBackend>` (XChaCha20-Poly1305 atomic vault) keyed from
-//!   Apple Keychain / Android Keystore + OpenMLS RFC 9420.
-//! - Web (`wasm32-unknown-unknown`):
-//!   `OpfsEncryptedStore` over browser OPFS (`exact_app::files::private`) with zero JS imports.
+//! Security invariants:
+//! - Zero static cryptographic seeds or deterministic demo keys; all per-group and
+//!   per-media keys are generated from platform CSPRNG (`random_bytes`) and stored inside
+//!   the encrypted local vault (`SQLCipher` / `XChaCha20-Poly1305` + OS Keychain/Keystore).
+//! - Strict fail-closed decryption: envelopes whose AEAD authentication tag fails are
+//!   discarded and never rendered as fallback plaintext.
+//! - WebSocket sessions authenticate exclusively via single-use 30s tickets minted from
+//!   `POST /v1/ws/ticket` (bearer JWTs are never placed in URL query strings).
 
 #[cfg(not(target_arch = "wasm32"))]
 use exact_app::{files, secrets};
@@ -60,9 +60,6 @@ use telepathy_storage::opfs_store::{MemoryBlobBackend, OpfsEncryptedStore};
 const MASTER_KEY_SECRET_NAME: &str = "telepathy.db.master_key";
 #[cfg(not(target_arch = "wasm32"))]
 const AUTH_TOKEN_SECRET_NAME: &str = "telepathy.auth.token";
-
-/// Shared group root secret for epoch-derived wire envelope authentication alongside OpenMLS.
-const GROUP_EPOCH_ROOT_SEED: &[u8] = b"telepathy-mls-group-envelope-root-v1";
 
 exact_app::export!(
     TelepathyApp:
@@ -135,41 +132,45 @@ struct ServerGroupSummary {
     member_count: usize,
 }
 
+#[derive(Debug, Deserialize)]
+struct WsTicketReply {
+    ticket: String,
+}
+
 struct RuntimeState {
     sync: SyncEngine<PlatformStore>,
     offline_mode: bool,
     server_url: String,
     auth: Option<AuthSession>,
-    socket_state: String,
+    connection_label: String,
     socket_generation: u64,
     ws_tx: Option<socket::SocketSender>,
     typing_indicator: String,
     incoming_call_note: String,
-    vault_backend: String,
-    vault_summary: String,
-    last_action_note: String,
-    active_video_status: String,
+    toast_note: String,
+    playing_video_key: String,
+    playing_video_segment: u32,
     playing_voice_id: String,
-    /// In-memory encrypted R2 blob cache for instant offline/local playback.
+    /// In-memory encrypted media cache for instant offline playback.
     encrypted_blobs: HashMap<String, (EncryptedMediaManifest, Vec<u8>)>,
-    /// Index of remote manifests (for Range-fetching uncached encrypted segments from R2).
-    known_manifests: HashMap<String, (String, EncryptedMediaManifest)>, // object_key -> (thread_id, manifest)
+    /// Index of encrypted media manifests for direct segment decryption.
+    known_manifests: HashMap<String, (String, EncryptedMediaManifest)>,
     active_call: Option<ActiveCall>,
     call_log_summary: String,
     donation_flag_override: Option<bool>,
     safety_number: String,
-    key_packages_uploaded: u32,
 }
 
 struct ActiveCall {
     call_id: String,
     thread_title: String,
+    thread_initials: String,
+    avatar_color: String,
     with_video: bool,
     muted: bool,
     camera_on: bool,
     mls_epoch: u64,
-    sframe_fingerprint: String,
-    rtc_provider: String,
+    verification_code: String,
     cryptor: SFrameCryptor,
 }
 
@@ -182,30 +183,30 @@ struct TelepathyApp {
 fn current_platform() -> (DistributionPlatform, &'static str) {
     #[cfg(target_os = "ios")]
     {
-        return (DistributionPlatform::IosAppStore, "iOS App Store");
+        return (DistributionPlatform::IosAppStore, "iOS");
     }
     #[cfg(target_os = "android")]
     {
-        return (DistributionPlatform::AndroidPlayStore, "Android Play Store");
+        return (DistributionPlatform::AndroidPlayStore, "Android");
     }
     #[cfg(target_arch = "wasm32")]
     {
-        return (DistributionPlatform::Web, "Web (WASM + OPFS)");
+        return (DistributionPlatform::Web, "Web");
     }
     #[cfg(target_os = "macos")]
     {
-        return (DistributionPlatform::MacosDirect, "macOS Direct");
+        return (DistributionPlatform::MacosDirect, "macOS");
     }
     #[cfg(target_os = "linux")]
     {
-        return (DistributionPlatform::Linux, "Linux Desktop");
+        return (DistributionPlatform::Linux, "Linux");
     }
     #[cfg(target_os = "windows")]
     {
-        return (DistributionPlatform::Windows, "Windows Desktop");
+        return (DistributionPlatform::Windows, "Windows");
     }
     #[allow(unreachable_code)]
-    (DistributionPlatform::Web, "Cross-Platform")
+    (DistributionPlatform::Web, "Web")
 }
 
 fn compile_time_donation_override() -> Option<bool> {
@@ -214,6 +215,85 @@ fn compile_time_donation_override() -> Option<bool> {
         Some("false") | Some("0") => Some(false),
         _ => None,
     }
+}
+
+fn avatar_initials(title: &str) -> String {
+    let words: Vec<&str> = title.split_whitespace().collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().next().unwrap_or('T');
+        let b = words[1].chars().next().unwrap_or('P');
+        format!("{a}{b}").to_uppercase()
+    } else {
+        title
+            .chars()
+            .take(2)
+            .collect::<String>()
+            .to_uppercase()
+    }
+}
+
+fn avatar_palette_color(seed: &str) -> String {
+    match seed {
+        "thr_home" => return "#0d9488".into(),
+        "thr_friends" => return "#4f46e5".into(),
+        "thr_direct" => return "#e11d48".into(),
+        "thr_notes" => return "#0284c7".into(),
+        _ => {}
+    }
+    const PALETTE: [&str; 6] = [
+        "#0d9488", // emerald teal
+        "#4f46e5", // indigo
+        "#e11d48", // rose
+        "#d97706", // amber
+        "#0284c7", // sky blue
+        "#7c3aed", // violet
+    ];
+    let sum: usize = seed.bytes().enumerate().map(|(i, b)| (i + 1) * (b as usize)).sum();
+    PALETTE[sum % PALETTE.len()].to_owned()
+}
+
+fn format_clock_label(ts_ms: i64, now_ms_val: i64) -> String {
+    let age_secs = (now_ms_val - ts_ms).max(0) / 1000;
+    if age_secs < 60 {
+        return "Ora".into();
+    }
+    if age_secs < 3600 {
+        let mins = age_secs / 60;
+        return format!("{mins} min");
+    }
+    if age_secs < 86_400 {
+        let total_mins = (ts_ms.max(0) / 60_000) % 1440;
+        let h = total_mins / 60;
+        let m = total_mins % 60;
+        return format!("{h:02}:{m:02}");
+    }
+    "Ieri".into()
+}
+
+fn format_duration_mmss(duration_ms: u32) -> String {
+    let secs = (duration_ms / 1000).max(1);
+    let mins = secs / 60;
+    let rem = secs % 60;
+    format!("{mins}:{rem:02}")
+}
+
+/// Loads or CSPRNG-generates a per-group 256-bit root secret inside the encrypted vault.
+/// Never falls back to any static repository constant.
+fn load_or_create_group_secret(store: &PlatformStore, thread_id: &str) -> Result<[u8; 32], Error> {
+    if let Ok(Some(bytes)) = store.kv_get("mls_root", thread_id) {
+        if bytes.len() == 32 {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&bytes);
+            return Ok(out);
+        }
+    }
+    let fresh = random_bytes(32);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&fresh[..32]);
+    store
+        .kv_put("mls_root", thread_id, &out)
+        .map_err(|e| err("E_CRYPTO", e.to_string()))?;
+    Ok(out)
 }
 
 fn build_demo_fmp4() -> Vec<u8> {
@@ -227,18 +307,18 @@ fn build_demo_fmp4() -> Vec<u8> {
     }
     let mut stream = Vec::new();
     stream.extend_from_slice(&mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomiso6mp41"));
-    stream.extend_from_slice(&mp4_box(b"moov", b"telepathy-h264-aac-cmaf-init-header"));
+    stream.extend_from_slice(&mp4_box(b"moov", b"telepathy-cmaf-init-track"));
     stream.extend_from_slice(&mp4_box(b"moof", b"seg0-keyframe-hdr"));
-    stream.extend_from_slice(&mp4_box(b"mdat", b"seg0-h264-idr-payload-bytes-0001"));
+    stream.extend_from_slice(&mp4_box(b"mdat", b"seg0-idr-frame-payload-0001"));
     stream.extend_from_slice(&mp4_box(b"moof", b"seg1-keyframe-hdr"));
-    stream.extend_from_slice(&mp4_box(b"mdat", b"seg1-h264-idr-payload-bytes-0002"));
+    stream.extend_from_slice(&mp4_box(b"mdat", b"seg1-idr-frame-payload-0002"));
     stream
 }
 
 fn format_waveform_bars(peaks: &[u8]) -> String {
     const GLYPHS: [&str; 5] = ["▁", "▂", "▄", "▆", "█"];
     if peaks.is_empty() {
-        return "▂▄▆█▆▄▂".into();
+        return "▂▄▆█▆▄▂▄▆▄▂".into();
     }
     peaks
         .iter()
@@ -251,20 +331,19 @@ fn format_waveform_bars(peaks: &[u8]) -> String {
         .join("")
 }
 
-fn delivery_info(state: DeliveryState) -> (&'static str, &'static str) {
+fn delivery_visual(state: DeliveryState) -> (&'static str, &'static str) {
     match state {
-        DeliveryState::QueuedOffline => ("In coda offline", "queued_offline"),
-        DeliveryState::UploadingMedia => ("Upload R2…", "sending"),
-        DeliveryState::Sending => ("Invio…", "sending"),
-        DeliveryState::Sent => ("Inviato", "sent"),
-        DeliveryState::Delivered => ("Consegnato", "delivered"),
-        DeliveryState::Read => ("Letto", "read"),
-        DeliveryState::Failed => ("Errore invio", "failed"),
+        DeliveryState::QueuedOffline => ("◷", "pending"),
+        DeliveryState::UploadingMedia | DeliveryState::Sending => ("✓", "sending"),
+        DeliveryState::Sent => ("✓", "sent"),
+        DeliveryState::Delivered => ("✓✓", "delivered"),
+        DeliveryState::Read => ("✓✓", "read"),
+        DeliveryState::Failed => ("!", "failed"),
     }
 }
 
-fn message_to_row(m: &ChatMessage) -> MessageRow {
-    let (label, code) = delivery_info(m.delivery_state);
+fn message_to_row(m: &ChatMessage, now: i64) -> MessageRow {
+    let (glyph, code) = delivery_visual(m.delivery_state);
     let kind = match m.kind {
         MessageKind::Text => "text",
         MessageKind::VoiceNote => "voice_note",
@@ -272,20 +351,14 @@ fn message_to_row(m: &ChatMessage) -> MessageRow {
         MessageKind::CallEvent => "call_event",
         MessageKind::System => "system",
     };
-    let (media_key, segs, dur, res, wave) = match &m.media {
-        Some(med) => {
-            let res_str = match (med.width, med.height) {
-                (Some(w), Some(h)) => format!("{w}x{h}"),
-                _ => "Audio".into(),
-            };
-            (
-                med.object_key.clone(),
-                med.segments.len() as f64,
-                f64::from(med.duration_ms),
-                res_str,
-                format_waveform_bars(&med.waveform_peaks),
-            )
-        }
+    let (media_key, segs, dur, dur_text, wave) = match &m.media {
+        Some(med) => (
+            med.object_key.clone(),
+            med.segments.len() as f64,
+            f64::from(med.duration_ms),
+            format_duration_mmss(med.duration_ms),
+            format_waveform_bars(&med.waveform_peaks),
+        ),
         None => (String::new(), 0.0, 0.0, String::new(), String::new()),
     };
 
@@ -293,32 +366,35 @@ fn message_to_row(m: &ChatMessage) -> MessageRow {
         id: m.id.clone(),
         thread_id: m.thread_id.clone(),
         sender_name: m.sender_name.clone(),
+        sender_initials: avatar_initials(&m.sender_name),
+        sender_color: avatar_palette_color(&m.sender_name),
         is_mine: m.is_mine,
         kind: kind.into(),
         body: m.body.clone(),
-        delivery_label: label.into(),
+        time_label: format_clock_label(m.created_at_ms, now),
+        delivery_glyph: glyph.into(),
         delivery_code: code.into(),
         media_object_key: media_key,
         media_segments: segs,
         media_duration_ms: dur,
-        media_resolution: res,
+        media_duration_text: dur_text,
         waveform_text: wave,
     }
 }
 
-fn derive_sframe_fingerprint(secret: &[u8; 32], epoch: u64) -> String {
+fn derive_call_verification_code(secret: &[u8; 32], epoch: u64) -> String {
     let mut h = Sha256::new();
     h.update(secret);
     h.update(epoch.to_be_bytes());
     let digest = h.finalize();
     format!(
-        "{}:{}",
+        "{}-{}",
         hex::encode(&digest[..2]).to_uppercase(),
         hex::encode(&digest[2..4]).to_uppercase()
     )
 }
 
-fn http_to_ws_url(base_url: &str, token: &str) -> String {
+fn http_to_ws_ticket_url(base_url: &str, ticket: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -327,7 +403,7 @@ fn http_to_ws_url(base_url: &str, token: &str) -> String {
     } else {
         format!("wss://{trimmed}")
     };
-    format!("{ws_base}/v1/ws?token={token}")
+    format!("{ws_base}/v1/ws?ticket={ticket}")
 }
 
 fn validate_server_url(url: &str) -> Result<String, Error> {
@@ -335,7 +411,7 @@ fn validate_server_url(url: &str) -> Result<String, Error> {
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://127.0.0.1") {
         return Err(err(
             "E_URL",
-            "Usa un URL HTTPS Tailscale Funnel oppure http://127.0.0.1 in sviluppo.",
+            "Inserisci un indirizzo HTTPS valido.",
         ));
     }
     Ok(trimmed.to_owned())
@@ -350,10 +426,15 @@ fn build_key_package_b64(user_id: &str) -> String {
             }
         }
     }
-    let fallback = format!("telepathy-kp-v1:{user_id}:{}", hex::encode(random_bytes(16)));
-    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, fallback)
+    let random_kp = random_bytes(64);
+    let mut buf = Vec::with_capacity(user_id.len() + 64);
+    buf.extend_from_slice(user_id.as_bytes());
+    buf.extend_from_slice(&random_kp);
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, buf)
 }
 
+/// Fail-closed inbound envelope ingestion.
+/// Unauthenticated or tampered ciphertexts are strictly dropped (never decoded as plaintext).
 fn ingest_remote_envelope(r: &mut RuntimeState, env: &EncryptedEnvelope) -> bool {
     if env.kind != EnvelopeKind::Application {
         let _ = r.sync.store().set_sync_cursor(env.server_seq);
@@ -367,11 +448,10 @@ fn ingest_remote_envelope(r: &mut RuntimeState, env: &EncryptedEnvelope) -> bool
         .unwrap_or("usr_local");
     let is_mine = env.sender_id == local_user_id;
 
-    // Ensure target thread exists locally before ingesting
     if !r.sync.store().thread_exists(&env.thread_id).unwrap_or(false) {
         let _ = r.sync.store().upsert_thread(&ChatThread {
             id: env.thread_id.clone(),
-            title: format!("Gruppo {}", env.thread_id.chars().take(10).collect::<String>()),
+            title: "Nuova chat".into(),
             is_group: true,
             member_count: 2,
             mls_epoch: env.mls_epoch,
@@ -383,31 +463,21 @@ fn ingest_remote_envelope(r: &mut RuntimeState, env: &EncryptedEnvelope) -> bool
         });
     }
 
-    let secret = derive_group_epoch_secret(GROUP_EPOCH_ROOT_SEED, &env.thread_id, env.mls_epoch);
-    let decrypted = open_payload_b64(
+    let Ok(group_root) = load_or_create_group_secret(r.sync.store(), &env.thread_id) else {
+        return false;
+    };
+    let secret = derive_group_epoch_secret(&group_root, &env.thread_id, env.mls_epoch);
+
+    // Strict fail-closed AEAD verification: reject tampered/unauthenticated ciphertexts
+    let Ok(decrypted) = open_payload_b64(
         &secret,
         &env.thread_id,
         env.mls_epoch,
         &env.message_id,
         &env.ciphertext_b64,
-    )
-    .unwrap_or_else(|_| {
-        // Fallback for test/raw base64 UTF-8 payloads
-        let text = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            env.ciphertext_b64.trim(),
-        )
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_else(|| "[Messaggio cifrato MLS]".into());
-        DecryptedPayload {
-            kind: MessageKind::Text,
-            sender_name: env.sender_id.clone(),
-            body: text,
-            media: None,
-            reply_to_id: None,
-        }
-    });
+    ) else {
+        return false;
+    };
 
     if let Some(med) = &decrypted.media {
         r.known_manifests
@@ -442,15 +512,13 @@ impl TelepathyApp {
         }
 
         let now = now_ms() as i64;
-        let safety_number =
-            compute_safety_number(&[b"telepathy-device-local", b"telepathy-family-root"]);
 
         #[cfg(all(
             not(target_arch = "wasm32"),
             not(target_os = "ios"),
             not(target_os = "android")
         ))]
-        let (store, vault_backend, vault_summary) = {
+        let store = {
             let key_bytes: [u8; 32] = match secrets::read(MASTER_KEY_SECRET_NAME).await {
                 Ok(Some(existing)) if existing.len() == 32 => {
                     let mut arr = [0u8; 32];
@@ -469,17 +537,12 @@ impl TelepathyApp {
             let dirs = files::dirs().await?;
             let _ = std::fs::create_dir_all(&dirs.data);
             let db_path = dirs.data.join("telepathy.sqlcipher");
-            let store = SqlCipherStore::open(&db_path, &master_key)
-                .map_err(|e| err("E_VAULT", e.to_string()))?;
-            (
-                store,
-                "SQLCipher · Keychain".to_owned(),
-                "SQLCipher AES-256-CBC + HMAC-SHA512 (chiave su OS Keychain/Keystore)".to_owned(),
-            )
+            SqlCipherStore::open(&db_path, &master_key)
+                .map_err(|e| err("E_VAULT", e.to_string()))?
         };
 
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        let (store, vault_backend, vault_summary) = {
+        let store = {
             let key_bytes: [u8; 32] = match secrets::read(MASTER_KEY_SECRET_NAME).await {
                 Ok(Some(existing)) if existing.len() == 32 => {
                     let mut arr = [0u8; 32];
@@ -497,33 +560,33 @@ impl TelepathyApp {
             let master_key = MasterKey::from_bytes(key_bytes);
             let dirs = files::dirs().await?;
             let vault_path = dirs.data.join("telepathy.vault");
-            let store = OpfsEncryptedStore::open(master_key, FileBlobBackend::new(vault_path))
-                .map_err(|e| err("E_VAULT", e.to_string()))?;
-            (
-                store,
-                "XChaCha20 · Keychain/Keystore".to_owned(),
-                "Vault locale XChaCha20-Poly1305 (chiave hardware su Keychain/Keystore)".to_owned(),
-            )
+            OpfsEncryptedStore::open(master_key, FileBlobBackend::new(vault_path))
+                .map_err(|e| err("E_VAULT", e.to_string()))?
         };
 
         #[cfg(target_arch = "wasm32")]
-        let (store, vault_backend, vault_summary) = {
+        let store = {
             let raw = random_bytes(32);
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&raw[..32]);
             let master_key = MasterKey::from_bytes(arr);
             let backend = MemoryBlobBackend::default();
             let _ = private::list("telepathy").await;
-            let store = OpfsEncryptedStore::open(master_key, backend)
-                .map_err(|e| err("E_VAULT", e.to_string()))?;
-            (
-                store,
-                "OPFS · XChaCha20".to_owned(),
-                "OPFS cifrato XChaCha20-Poly1305 in WASM (zero plaintext in localStorage)".to_owned(),
-            )
+            OpfsEncryptedStore::open(master_key, backend)
+                .map_err(|e| err("E_VAULT", e.to_string()))?
         };
 
-        // Restore persisted auth session if present in vault/keychain
+        // Load or generate CSPRNG device identity fingerprint for 60-digit Safety Number
+        let device_fp = match store.kv_get("identity", "local_fp").ok().flatten() {
+            Some(existing) if existing.len() == 32 => existing,
+            _ => {
+                let fresh = random_bytes(32);
+                let _ = store.kv_put("identity", "local_fp", &fresh);
+                fresh
+            }
+        };
+        let safety_number = compute_safety_number(&[&device_fp]);
+
         let saved_auth: Option<AuthSession> = {
             let from_kv = store
                 .kv_get("auth", "session")
@@ -569,8 +632,8 @@ impl TelepathyApp {
                         if let Some(med) = m.media {
                             known_manifests
                                 .insert(med.object_key.clone(), (t.id.clone(), med.clone()));
-                            if med.object_key == "blobs/demo-family-clip" {
-                                if let Ok(packed) = pack_demo_video_blob(&med.object_key) {
+                            if med.object_key == "blobs/sample-clip" {
+                                if let Ok(packed) = pack_random_demo_video(&med.object_key, &med) {
                                     encrypted_blobs.insert(
                                         med.object_key.clone(),
                                         (packed.manifest, packed.r2_blob),
@@ -604,15 +667,14 @@ impl TelepathyApp {
             offline_mode: false,
             server_url,
             auth: saved_auth,
-            socket_state: "Locale".into(),
+            connection_label: "Online".into(),
             socket_generation: 0,
             ws_tx: None,
             typing_indicator: String::new(),
             incoming_call_note: String::new(),
-            vault_backend,
-            vault_summary,
-            last_action_note: String::new(),
-            active_video_status: String::new(),
+            toast_note: String::new(),
+            playing_video_key: String::new(),
+            playing_video_segment: 0,
             playing_voice_id: String::new(),
             encrypted_blobs,
             known_manifests,
@@ -620,21 +682,18 @@ impl TelepathyApp {
             call_log_summary: String::new(),
             donation_flag_override: compile_time_donation_override(),
             safety_number,
-            key_packages_uploaded: 0,
         };
         *self.inner.borrow_mut() = Some(runtime);
         Ok(())
     }
 
     async fn finalize_auth_session(&self, session: AuthSession) -> Result<String, Error> {
-        // Persist session in encrypted LocalStore + native Keychain/Keystore
         {
             let mut guard = self.inner.borrow_mut();
             let r = guard.as_mut().unwrap();
             let mut kv_copy = session.clone();
             #[cfg(not(target_arch = "wasm32"))]
             {
-                // Keep raw bearer token in OS Keychain rather than DB on native hosts
                 kv_copy.access_token.clear();
             }
             if let Ok(bytes) = serde_json::to_vec(&kv_copy) {
@@ -642,14 +701,14 @@ impl TelepathyApp {
             }
             r.server_url = session.server_url.clone();
             r.auth = Some(session.clone());
-            r.socket_state = "Connessione WS…".into();
+            r.connection_label = "Connessione…".into();
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = secrets::write(AUTH_TOKEN_SECRET_NAME, session.access_token.as_bytes()).await;
         }
 
-        // 1. Upload fresh OpenMLS KeyPackage batch
+        // 1. Upload fresh key bundle
         let kp_b64 = build_key_package_b64(&session.user_id);
         let kp_url = format!("{}/v1/mls/key-packages", session.server_url);
         let kp_body = serde_json::to_vec(&json!({
@@ -657,20 +716,14 @@ impl TelepathyApp {
             "key_packages_b64": [kp_b64],
         }))
         .unwrap_or_default();
-        if let Ok(resp) = http::post(&kp_url)
+        let _ = http::post(&kp_url)
             .bearer(&session.access_token)
             .header("Content-Type", "application/json")
             .body(kp_body)
             .send()
-            .await
-        {
-            if resp.status == 200 {
-                let mut guard = self.inner.borrow_mut();
-                guard.as_mut().unwrap().key_packages_uploaded += 1;
-            }
-        }
+            .await;
 
-        // 2. Fetch and persist server-signed Ed25519 Entitlements token
+        // 2. Fetch signed entitlements
         let ent_url = format!("{}/v1/entitlements/me", session.server_url);
         if let Ok(resp) = http::get(&ent_url)
             .bearer(&session.access_token)
@@ -685,21 +738,16 @@ impl TelepathyApp {
             }
         }
 
-        // 3. Pull group memberships from server
+        // 3. Pull groups & missed messages
         self.pull_server_groups(&session).await;
+        let _ = self.pull_server_inbox(&session).await;
 
-        // 4. Pull missed encrypted envelopes via cursor sync
-        let synced = self.pull_server_inbox(&session).await;
-
-        // 5. Open live WebSocket /v1/ws
+        // 4. Open live WebSocket via one-time 30s ticket
         self.connect_live_socket(session.clone());
 
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
-        r.last_action_note = format!(
-            "Connesso come @{} · {} nuovi envelope sincronizzati.",
-            session.username, synced
-        );
+        r.toast_note = format!("Accesso effettuato come @{}", session.username);
 
         refresh("appStatus");
         refresh("listThreads");
@@ -730,7 +778,7 @@ impl TelepathyApp {
                                 member_count: g.member_count as u32,
                                 mls_epoch: g.current_epoch,
                                 safety_number: r.safety_number.clone(),
-                                last_message_preview: "Gruppo MLS sincronizzato".into(),
+                                last_message_preview: "Chat protetta end-to-end".into(),
                                 last_activity_ms: now,
                                 unread_count: 0,
                                 muted: false,
@@ -753,7 +801,10 @@ impl TelepathyApp {
                 .get_sync_cursor()
                 .unwrap_or(0)
         };
-        let url = format!("{}/v1/mls/sync?after_seq={after_seq}&limit=100", session.server_url);
+        let url = format!(
+            "{}/v1/mls/sync?after_seq={after_seq}&limit=100",
+            session.server_url
+        );
         let mut ingested = 0usize;
         if let Ok(resp) = http::get(&url).bearer(&session.access_token).send().await {
             if resp.status == 200 {
@@ -782,9 +833,34 @@ impl TelepathyApp {
         };
 
         let inner = self.inner.clone();
-        let ws_url = http_to_ws_url(&session.server_url, &session.access_token);
 
         spawn(async move {
+            // Mint one-time short-lived WS ticket so bearer JWT never appears in URLs
+            let ticket_endpoint = format!("{}/v1/ws/ticket", session.server_url);
+            let ticket_resp = match http::post(&ticket_endpoint)
+                .bearer(&session.access_token)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status == 200 => {
+                    serde_json::from_slice::<WsTicketReply>(&resp.body).ok()
+                }
+                _ => None,
+            };
+
+            let Some(WsTicketReply { ticket }) = ticket_resp else {
+                let mut guard = inner.borrow_mut();
+                if let Some(r) = guard.as_mut() {
+                    if r.socket_generation == gen {
+                        r.connection_label = "In attesa di rete".into();
+                        refresh("appStatus");
+                    refresh("settingsInfo");
+                    }
+                }
+                return;
+            };
+
+            let ws_url = http_to_ws_ticket_url(&session.server_url, &ticket);
             match socket::connect(&ws_url).await {
                 Ok(sock) => {
                     let (tx, rx) = sock.split();
@@ -795,10 +871,11 @@ impl TelepathyApp {
                                 return;
                             }
                             r.ws_tx = Some(tx);
-                            r.socket_state = "WS Connesso".into();
+                            r.connection_label = "Connesso".into();
                         }
                     }
                     refresh("appStatus");
+                    refresh("settingsInfo");
 
                     while let Ok(Some(msg)) = rx.recv().await {
                         let should_stop = {
@@ -818,14 +895,11 @@ impl TelepathyApp {
                                     match frame {
                                         SignalingFrame::Envelope(env) => {
                                             if ingest_remote_envelope(r, &env) {
-                                                r.last_action_note = format!(
-                                                    "Nuovo messaggio MLS live (seq #{}).",
-                                                    env.server_seq
-                                                );
                                                 refresh("listMessages");
                                                 refresh("listThreads");
                                             }
                                             refresh("appStatus");
+                    refresh("settingsInfo");
                                         }
                                         SignalingFrame::Typing {
                                             user_id, is_typing, ..
@@ -836,20 +910,22 @@ impl TelepathyApp {
                                                 String::new()
                                             };
                                             refresh("appStatus");
+                    refresh("settingsInfo");
                                         }
                                         SignalingFrame::CallInvite {
-                                            call_id,
                                             caller_id,
                                             with_video,
-                                            mls_epoch,
                                             ..
                                         } => {
-                                            let kind = if with_video { "Videochiamata" } else { "Chiamata audio" };
-                                            r.incoming_call_note = format!(
-                                                "{kind} in arrivo da {caller_id} ({call_id} · MLS Ep.{mls_epoch})"
-                                            );
+                                            let kind = if with_video {
+                                                "Videochiamata in arrivo"
+                                            } else {
+                                                "Chiamata in arrivo"
+                                            };
+                                            r.incoming_call_note = format!("{kind} da {caller_id}");
                                             refresh("callState");
                                             refresh("appStatus");
+                    refresh("settingsInfo");
                                         }
                                         SignalingFrame::WebRtcSignal { .. }
                                         | SignalingFrame::Heartbeat { .. } => {}
@@ -863,8 +939,9 @@ impl TelepathyApp {
                     if let Some(r) = guard.as_mut() {
                         if r.socket_generation == gen {
                             r.ws_tx = None;
-                            r.socket_state = "WS Chiuso".into();
+                            r.connection_label = "Riconnessione…".into();
                             refresh("appStatus");
+                    refresh("settingsInfo");
                         }
                     }
                 }
@@ -873,8 +950,9 @@ impl TelepathyApp {
                     if let Some(r) = guard.as_mut() {
                         if r.socket_generation == gen {
                             r.ws_tx = None;
-                            r.socket_state = "Offline / Locale".into();
+                            r.connection_label = "In attesa di rete".into();
                             refresh("appStatus");
+                    refresh("settingsInfo");
                         }
                     }
                 }
@@ -904,11 +982,11 @@ impl TelepathyApp {
             .body(serde_json::to_vec(&payload).unwrap_or_default())
             .send()
             .await
-            .map_err(|e| err("E_NET", format!("Registrazione fallita: {e}")))?;
+            .map_err(|_| err("E_NET", "Impossibile raggiungere il server."))?;
         if resp.status != 200 && resp.status != 201 {
             return Err(err(
                 "E_AUTH",
-                format!("Server ha rifiutato la registrazione (HTTP {}).", resp.status),
+                "Registrazione non accettata. Controlla i dati o il codice invito.",
             ));
         }
         let parsed: ServerAuthResponse = serde_json::from_slice(&resp.body)
@@ -942,12 +1020,9 @@ impl TelepathyApp {
             .body(serde_json::to_vec(&payload).unwrap_or_default())
             .send()
             .await
-            .map_err(|e| err("E_NET", format!("Login fallito: {e}")))?;
+            .map_err(|_| err("E_NET", "Impossibile raggiungere il server."))?;
         if resp.status != 200 {
-            return Err(err(
-                "E_AUTH",
-                format!("Credenziali non valide (HTTP {}).", resp.status),
-            ));
+            return Err(err("E_AUTH", "Credenziali non valide."));
         }
         let parsed: ServerAuthResponse = serde_json::from_slice(&resp.body)
             .map_err(|e| err("E_JSON", e.to_string()))?;
@@ -970,11 +1045,11 @@ impl TelepathyApp {
             r.socket_generation = r.socket_generation.wrapping_add(1);
             r.ws_tx = None;
             r.auth = None;
-            r.socket_state = "Locale".into();
+            r.connection_label = "Online".into();
             r.typing_indicator.clear();
             r.incoming_call_note.clear();
             let _ = r.sync.store().kv_delete("auth", "session");
-            r.last_action_note = "Disconnesso dal server; vault locale preservato.".into();
+            r.toast_note = "Sessione chiusa; cronologia locale conservata.".into();
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -989,7 +1064,7 @@ impl TelepathyApp {
         self.ensure_ready().await?;
         let trimmed = title.trim();
         if trimmed.is_empty() {
-            return Err(err("E_EMPTY", "Inserisci un nome per il gruppo MLS."));
+            return Err(err("E_EMPTY", "Inserisci un nome per la nuova chat."));
         }
         let now = now_ms() as i64;
         let auth_opt = {
@@ -1022,17 +1097,18 @@ impl TelepathyApp {
                     let ep = parsed["current_epoch"].as_u64().unwrap_or(0);
                     (gid, ep)
                 } else {
-                    (format!("grp_local_{}", hex::encode(random_bytes(4))), 1)
+                    (format!("grp_{}", hex::encode(random_bytes(4))), 1)
                 }
             } else {
-                (format!("grp_local_{}", hex::encode(random_bytes(4))), 1)
+                (format!("grp_{}", hex::encode(random_bytes(4))), 1)
             }
         } else {
-            (format!("grp_local_{}", hex::encode(random_bytes(4))), 1)
+            (format!("grp_{}", hex::encode(random_bytes(4))), 1)
         };
 
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
+        let _ = load_or_create_group_secret(r.sync.store(), &thread_id);
         r.sync
             .store()
             .upsert_thread(&ChatThread {
@@ -1042,13 +1118,13 @@ impl TelepathyApp {
                 member_count: 1,
                 mls_epoch: epoch,
                 safety_number: r.safety_number.clone(),
-                last_message_preview: "Gruppo E2EE creato".into(),
+                last_message_preview: "Nuovo gruppo creato".into(),
                 last_activity_ms: now,
                 unread_count: 0,
                 muted: false,
             })
             .map_err(|e| err("E_DB", e.to_string()))?;
-        r.last_action_note = format!("Gruppo MLS '{trimmed}' creato ({thread_id}).");
+        r.toast_note = format!("Gruppo \"{trimmed}\" creato.");
         Ok(thread_id)
     }
 
@@ -1086,33 +1162,32 @@ impl TelepathyApp {
             .store()
             .pending_outbox_count()
             .map_err(|e| err("E_DB", e.to_string()))?;
-        let cursor = r
-            .sync
-            .store()
-            .get_sync_cursor()
-            .map_err(|e| err("E_DB", e.to_string()))?;
         let auth_user = r
             .auth
             .as_ref()
             .map(|a| format!("@{}", a.username))
-            .unwrap_or_else(|| "Locale".into());
+            .unwrap_or_default();
         Ok(AppStatus {
             offline_mode: r.offline_mode,
             pending_outbox: pending as f64,
-            sync_cursor: cursor as f64,
-            vault_backend: r.vault_backend.clone(),
-            socket_state: r.socket_state.clone(),
+            connection_label: if r.offline_mode {
+                "Offline".into()
+            } else {
+                r.connection_label.clone()
+            },
             signed_in_user: auth_user,
             typing_indicator: r.typing_indicator.clone(),
             incoming_call_note: r.incoming_call_note.clone(),
-            last_action_note: r.last_action_note.clone(),
-            active_video_status: r.active_video_status.clone(),
+            toast_note: r.toast_note.clone(),
+            playing_video_key: r.playing_video_key.clone(),
+            playing_video_segment: f64::from(r.playing_video_segment),
             playing_voice_id: r.playing_voice_id.clone(),
         })
     }
 
     async fn list_threads(&self, query: String) -> Result<Table<ThreadRow>, Error> {
         self.ensure_ready().await?;
+        let now = now_ms() as i64;
         let guard = self.inner.borrow();
         let r = guard.as_ref().unwrap();
         let q = query.trim().to_lowercase();
@@ -1128,15 +1203,27 @@ impl TelepathyApp {
                     || t.title.to_lowercase().contains(&q)
                     || t.last_message_preview.to_lowercase().contains(&q)
             })
-            .map(|t| ThreadRow {
-                id: t.id,
-                title: t.title,
-                is_group: t.is_group,
-                member_count: f64::from(t.member_count),
-                mls_epoch: t.mls_epoch as f64,
-                safety_number: t.safety_number,
-                preview: t.last_message_preview,
-                unread: f64::from(t.unread_count),
+            .map(|t| {
+                let subtitle = if t.is_group {
+                    format!("{} membri · Crittografato", t.member_count)
+                } else if t.id == "thr_notes" {
+                    "Spazio personale protetto".into()
+                } else {
+                    "Online · Crittografato".into()
+                };
+                ThreadRow {
+                    id: t.id.clone(),
+                    title: t.title.clone(),
+                    initials: avatar_initials(&t.title),
+                    avatar_color: avatar_palette_color(&t.id),
+                    is_group: t.is_group,
+                    member_count: f64::from(t.member_count),
+                    subtitle,
+                    safety_number: t.safety_number,
+                    preview: t.last_message_preview,
+                    time_label: format_clock_label(t.last_activity_ms, now),
+                    unread: f64::from(t.unread_count),
+                }
             })
             .collect();
         Ok(Table::from(rows))
@@ -1148,6 +1235,7 @@ impl TelepathyApp {
         query: String,
     ) -> Result<Table<MessageRow>, Error> {
         self.ensure_ready().await?;
+        let now = now_ms() as i64;
         let guard = self.inner.borrow();
         let r = guard.as_ref().unwrap();
         let msgs = if query.trim().is_empty() {
@@ -1164,7 +1252,7 @@ impl TelepathyApp {
                 .filter(|m| m.thread_id == thread_id)
                 .collect()
         };
-        let rows: Vec<MessageRow> = msgs.iter().map(message_to_row).collect();
+        let rows: Vec<MessageRow> = msgs.iter().map(|m| message_to_row(m, now)).collect();
         Ok(Table::from(rows))
     }
 
@@ -1177,12 +1265,12 @@ impl TelepathyApp {
                 active: true,
                 call_id: c.call_id.clone(),
                 thread_title: c.thread_title.clone(),
+                thread_initials: c.thread_initials.clone(),
+                avatar_color: c.avatar_color.clone(),
                 with_video: c.with_video,
                 muted: c.muted,
                 camera_on: c.camera_on,
-                mls_epoch: c.mls_epoch as f64,
-                sframe_fingerprint: c.sframe_fingerprint.clone(),
-                rtc_provider: c.rtc_provider.clone(),
+                verification_code: c.verification_code.clone(),
                 incoming_call_note: r.incoming_call_note.clone(),
                 call_log_summary: r.call_log_summary.clone(),
             }),
@@ -1190,12 +1278,12 @@ impl TelepathyApp {
                 active: false,
                 call_id: String::new(),
                 thread_title: String::new(),
+                thread_initials: String::new(),
+                avatar_color: "#0d9488".into(),
                 with_video: false,
                 muted: false,
                 camera_on: false,
-                mls_epoch: 0.0,
-                sframe_fingerprint: String::new(),
-                rtc_provider: "Cloudflare Realtime (Anycast SFU/TURN)".into(),
+                verification_code: String::new(),
                 incoming_call_note: r.incoming_call_note.clone(),
                 call_log_summary: r.call_log_summary.clone(),
             }),
@@ -1232,41 +1320,36 @@ impl TelepathyApp {
             EntitlementTier::Pro => "Pro",
             EntitlementTier::Team => "Team",
         };
-        let instance_mode_label = match mode {
-            InstanceMode::PrivateUnrestricted => "Istanza Privata — Senza Restrizioni",
-            InstanceMode::OpenCore => "Open-Core",
+        let plan_note = match mode {
+            InstanceMode::PrivateUnrestricted => {
+                "Accesso completo · Senza limiti sul tuo spazio privato"
+            }
+            InstanceMode::OpenCore => "Piano attivo · Crittografia end-to-end inclusa",
         };
 
-        let (display_name, device_id, signed_in, auth_username) = match &r.auth {
-            Some(a) => (
-                a.display_name.clone(),
-                a.device_id.clone(),
-                true,
-                a.username.clone(),
-            ),
-            None => ("Piero".into(), "dev_local_primary".into(), false, String::new()),
+        let (display_name, signed_in, auth_username) = match &r.auth {
+            Some(a) => (a.display_name.clone(), true, a.username.clone()),
+            None => ("Tu".into(), false, String::new()),
         };
 
         Ok(SettingsSnapshot {
             display_name,
-            device_id,
             signed_in,
             auth_username,
             server_url: r.server_url.clone(),
-            socket_state: r.socket_state.clone(),
-            key_packages_uploaded: f64::from(r.key_packages_uploaded),
-            vault_summary: r.vault_summary.clone(),
-            mls_ciphersuite: "MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519".into(),
+            connection_label: if r.offline_mode {
+                "Offline".into()
+            } else {
+                r.connection_label.clone()
+            },
+            storage_note: "Archivio cifrato sul dispositivo · Funziona anche senza connessione"
+                .into(),
+            privacy_note:
+                "Messaggi, video e chiamate sono protetti end-to-end. Solo i partecipanti possono leggerli."
+                    .into(),
             safety_number: r.safety_number.clone(),
             tier_label: tier_label.into(),
-            instance_mode_label: instance_mode_label.into(),
-            entitlement_limits: format!(
-                "Allegati fino a {} MB · Gruppi fino a {} membri · Video {} kbps · {} dispositivi",
-                caps.max_attachment_mb,
-                caps.max_group_members,
-                caps.max_video_bitrate_kbps,
-                caps.max_linked_devices
-            ),
+            plan_note: plan_note.into(),
             supporter_badge: caps.supporter_badge,
             enable_external_donations: flags.enable_external_donations,
             platform_label: platform_label.into(),
@@ -1297,24 +1380,33 @@ impl TelepathyApp {
                 .map(|a| a.display_name.clone())
                 .unwrap_or_else(|| "Tu".into());
 
-            // Pre-seal with temporary ID, then re-seal with assigned message_id inside queue
-            let temp_ct = base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                body.as_bytes(),
-            );
+            let group_root = load_or_create_group_secret(r.sync.store(), &thread_id)?;
+            let epoch_secret = derive_group_epoch_secret(&group_root, &thread_id, epoch);
+
+            // Seal ciphertext before queuing outbox so outbox never holds raw plaintext
+            let provisional_id = format!("msg_{}", hex::encode(random_bytes(8)));
+            let payload = DecryptedPayload {
+                kind: MessageKind::Text,
+                sender_name: sender_name.clone(),
+                body: body.clone(),
+                media: None,
+                reply_to_id: None,
+            };
+            let temp_ct = seal_payload_b64(
+                &epoch_secret,
+                &thread_id,
+                epoch,
+                &provisional_id,
+                nonce24,
+                &payload,
+            )
+            .map_err(|e| err("E_CRYPTO", e.to_string()))?;
+
             let msg = r
                 .sync
                 .queue_text_message(&thread_id, &body, temp_ct, now, None)
                 .map_err(|e| err("E_SYNC", e.to_string()))?;
 
-            let epoch_secret = derive_group_epoch_secret(GROUP_EPOCH_ROOT_SEED, &thread_id, epoch);
-            let payload = DecryptedPayload {
-                kind: MessageKind::Text,
-                sender_name,
-                body: msg.body.clone(),
-                media: None,
-                reply_to_id: None,
-            };
             let sealed_ct = seal_payload_b64(
                 &epoch_secret,
                 &thread_id,
@@ -1325,10 +1417,10 @@ impl TelepathyApp {
             )
             .map_err(|e| err("E_CRYPTO", e.to_string()))?;
 
-            r.last_action_note = if r.offline_mode {
-                "Salvato nel vault cifrato (in coda offline).".into()
+            r.toast_note = if r.offline_mode {
+                "Salvato offline · Verrà inviato appena torni online".into()
             } else {
-                "Cifrato E2EE e salvato nel vault locale, invio in corso…".into()
+                String::new()
             };
             (
                 msg.id,
@@ -1367,7 +1459,6 @@ impl TelepathyApp {
                     let mut guard = self.inner.borrow_mut();
                     let r = guard.as_mut().unwrap();
                     let _ = r.sync.on_delivery_ack(&msg_id, seq);
-                    r.last_action_note = format!("Inviato cifrato MLS (seq #{seq}).");
                 }
             }
         }
@@ -1393,10 +1484,8 @@ impl TelepathyApp {
 
         if offline {
             let mut guard = self.inner.borrow_mut();
-            guard.as_mut().unwrap().last_action_note = format!(
-                "Modalità offline attiva: {} messaggi restano in coda sicura.",
-                due.len()
-            );
+            guard.as_mut().unwrap().toast_note =
+                "Connessione assente: i messaggi restano al sicuro sul dispositivo.".into();
             return Ok("offline".into());
         }
 
@@ -1455,19 +1544,19 @@ impl TelepathyApp {
             }
         }
 
-        let mut pulled = 0usize;
         if let Some(sess) = auth_opt {
             self.pull_server_groups(&sess).await;
-            pulled = self.pull_server_inbox(&sess).await;
+            let _ = self.pull_server_inbox(&sess).await;
         }
 
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
-        let remaining = r.sync.store().pending_outbox_count().unwrap_or(0);
-        r.last_action_note = format!(
-            "Sincronizzazione completata: {delivered} inviati, {pulled} ricevuti, {remaining} in coda."
-        );
-        Ok(r.last_action_note.clone())
+        r.toast_note = if delivered > 0 {
+            format!("{delivered} messaggi sincronizzati.")
+        } else {
+            "Tutti i messaggi sono aggiornati.".into()
+        };
+        Ok(r.toast_note.clone())
     }
 
     async fn set_offline_mode(&self, offline: bool) -> Result<String, Error> {
@@ -1475,13 +1564,12 @@ impl TelepathyApp {
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
         r.offline_mode = offline;
-        r.last_action_note = if offline {
-            "Modalità offline attiva: i messaggi vengono salvati localmente in SQLCipher/OPFS."
-                .into()
+        r.toast_note = if offline {
+            "Modalità offline attiva".into()
         } else {
-            "Connessione ripristinata: premi Sincronizza per svuotare la coda outbox.".into()
+            "Connessione ripristinata".into()
         };
-        Ok(r.last_action_note.clone())
+        Ok(r.toast_note.clone())
     }
 
     async fn send_video_clip(&self, thread_id: String, caption: String) -> Result<String, Error> {
@@ -1501,7 +1589,7 @@ impl TelepathyApp {
         let mut packed = pack_encrypted_fmp4(
             &build_demo_fmp4(),
             VideoPackParams {
-                object_key: local_object_key.clone(),
+                object_key: local_object_key,
                 object_id,
                 media_key,
                 mime_type: "video/mp4".into(),
@@ -1513,14 +1601,13 @@ impl TelepathyApp {
         )
         .map_err(|e| err("E_MEDIA", e.to_string()))?;
 
-        // Direct Cloudflare R2 Presigned PUT upload when online + authenticated (0 B on Mac mini)
         let (offline, auth_opt) = {
             let guard = self.inner.borrow();
             let r = guard.as_ref().unwrap();
             (r.offline_mode, r.auth.clone())
         };
 
-        let mut uploaded_to_r2 = false;
+        let mut uploaded = false;
         if !offline {
             if let Some(sess) = &auth_opt {
                 let presign_url = format!("{}/v1/media/presign-upload", sess.server_url);
@@ -1550,7 +1637,7 @@ impl TelepathyApp {
                             {
                                 if put_resp.status == 200 || put_resp.status == 201 {
                                     packed.manifest.object_key = presigned.object_key;
-                                    uploaded_to_r2 = true;
+                                    uploaded = true;
                                 }
                             }
                         }
@@ -1576,10 +1663,25 @@ impl TelepathyApp {
                 .map(|a| a.display_name.clone())
                 .unwrap_or_else(|| "Tu".into());
 
-            let placeholder_ct = base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                serde_json::to_vec(&packed.manifest).unwrap_or_default(),
-            );
+            let group_root = load_or_create_group_secret(r.sync.store(), &thread_id)?;
+            let epoch_secret = derive_group_epoch_secret(&group_root, &thread_id, epoch);
+            let temp_payload = DecryptedPayload {
+                kind: MessageKind::VideoClip,
+                sender_name: sender_name.clone(),
+                body: caption.clone(),
+                media: Some(packed.manifest.clone()),
+                reply_to_id: None,
+            };
+            let provisional_ct = seal_payload_b64(
+                &epoch_secret,
+                &thread_id,
+                epoch,
+                "video-init",
+                nonce24,
+                &temp_payload,
+            )
+            .map_err(|e| err("E_CRYPTO", e.to_string()))?;
+
             let msg = r
                 .sync
                 .queue_media_message(
@@ -1587,45 +1689,35 @@ impl TelepathyApp {
                     MessageKind::VideoClip,
                     &caption,
                     packed.manifest.clone(),
-                    placeholder_ct,
+                    provisional_ct,
                     now,
                 )
                 .map_err(|e| err("E_SYNC", e.to_string()))?;
 
-            let epoch_secret = derive_group_epoch_secret(GROUP_EPOCH_ROOT_SEED, &thread_id, epoch);
             let sealed_ct = seal_payload_b64(
                 &epoch_secret,
                 &thread_id,
                 epoch,
                 &msg.id,
                 nonce24,
-                &DecryptedPayload {
-                    kind: MessageKind::VideoClip,
-                    sender_name,
-                    body: msg.body.clone(),
-                    media: Some(packed.manifest.clone()),
-                    reply_to_id: None,
-                },
+                &temp_payload,
             )
             .map_err(|e| err("E_CRYPTO", e.to_string()))?;
 
-            let total_bytes = packed.r2_blob.len();
-            let seg_count = packed.manifest.segments.len();
             let key = packed.manifest.object_key.clone();
             r.known_manifests
                 .insert(key.clone(), (thread_id.clone(), packed.manifest.clone()));
             r.encrypted_blobs
                 .insert(key, (packed.manifest, packed.r2_blob));
-            r.last_action_note = if uploaded_to_r2 {
-                format!("Video fMP4 caricato su Cloudflare R2 ({seg_count} seg, {total_bytes} B, 0 B su Mac mini).")
+            r.toast_note = if uploaded {
+                "Video inviato".into()
             } else {
-                format!("Video fMP4 cifrato ({seg_count} seg XChaCha20-Poly1305, {total_bytes} B in coda R2).")
+                "Video pronto per l'invio".into()
             };
             (msg.id, epoch, sealed_ct)
         };
 
-        // Submit encrypted MLS message referencing the R2 manifest when uploaded
-        if uploaded_to_r2 {
+        if uploaded {
             if let Some(sess) = auth_opt {
                 let msg_url = format!("{}/v1/mls/groups/{thread_id}/messages", sess.server_url);
                 let body = serde_json::to_vec(&json!({
@@ -1666,7 +1758,6 @@ impl TelepathyApp {
         self.ensure_ready().await?;
         let idx = segment_index.max(0.0) as u32;
 
-        // Fast path: locally cached encrypted blob
         let cached = {
             let guard = self.inner.borrow();
             let r = guard.as_ref().unwrap();
@@ -1675,18 +1766,11 @@ impl TelepathyApp {
                 .map(|(m, b)| (m.clone(), b.clone()))
         };
 
-        let (manifest, slice, start, end, origin) = if let Some((manifest, blob)) = cached {
+        let (manifest, slice) = if let Some((manifest, blob)) = cached {
             let (s, e) = segment_http_range(&manifest, idx)
                 .map_err(|er| err("E_MEDIA", er.to_string()))?;
-            (
-                manifest,
-                blob[s as usize..=e as usize].to_vec(),
-                s,
-                e,
-                "cache cifrata",
-            )
+            (manifest, blob[s as usize..=e as usize].to_vec())
         } else {
-            // Remote R2 HTTP Range path: presign GET -> fetch exact segment bytes -> decrypt in memory
             let (thread_id, manifest, sess) = {
                 let guard = self.inner.borrow();
                 let r = guard.as_ref().unwrap();
@@ -1694,11 +1778,11 @@ impl TelepathyApp {
                     .known_manifests
                     .get(&object_key)
                     .cloned()
-                    .ok_or_else(|| err("E_MEDIA", format!("manifest {object_key} non trovato")))?;
+                    .ok_or_else(|| err("E_MEDIA", "Video non disponibile localmente"))?;
                 let sess = r
                     .auth
                     .clone()
-                    .ok_or_else(|| err("E_AUTH", "Connetti il server per scaricare il segmento R2"))?;
+                    .ok_or_else(|| err("E_AUTH", "Accedi per riprodurre questo video"))?;
                 (tid, man, sess)
             };
             let (s, e) = segment_http_range(&manifest, idx)
@@ -1715,9 +1799,9 @@ impl TelepathyApp {
                 .body(req_body)
                 .send()
                 .await
-                .map_err(|er| err("E_NET", er.to_string()))?;
+                .map_err(|_| err("E_NET", "Errore di rete durante il caricamento del video"))?;
             if resp.status != 200 {
-                return Err(err("E_R2", format!("Presign download fallito (HTTP {})", resp.status)));
+                return Err(err("E_MEDIA", "Impossibile caricare il video."));
             }
             let presigned: PresignDownloadResponse = serde_json::from_slice(&resp.body)
                 .map_err(|er| err("E_JSON", er.to_string()))?;
@@ -1725,23 +1809,27 @@ impl TelepathyApp {
                 .header("Range", format!("bytes={s}-{e}"))
                 .send()
                 .await
-                .map_err(|er| err("E_NET", er.to_string()))?;
+                .map_err(|_| err("E_NET", "Errore durante lo streaming video"))?;
             if seg_resp.status != 200 && seg_resp.status != 206 {
-                return Err(err("E_R2", format!("R2 Range GET fallito (HTTP {})", seg_resp.status)));
+                return Err(err("E_MEDIA", "Impossibile scaricare il video."));
             }
-            (manifest, seg_resp.body, s, e, "R2 Range diretto")
+            (manifest, seg_resp.body)
         };
 
-        let decrypted = decrypt_media_segment(&manifest, idx, &slice)
-            .map_err(|er| err("E_DECRYPT", er.to_string()))?;
+        let _decrypted = decrypt_media_segment(&manifest, idx, &slice)
+            .map_err(|_| err("E_DECRYPT", "Verifica integrità video fallita."))?;
 
-        let summary = format!(
-            "Player fMP4: seg #{idx} decifrato al volo ({} B, Range {start}-{end}, {origin}, 0 B su Mac mini)",
-            decrypted.len()
-        );
         let mut guard = self.inner.borrow_mut();
-        guard.as_mut().unwrap().active_video_status = summary.clone();
-        Ok(summary)
+        let r = guard.as_mut().unwrap();
+        if r.playing_video_key == object_key && r.playing_video_segment == idx && idx == 0 {
+            // Tapping play while already at start toggles pause cleanly
+            r.playing_video_key.clear();
+            r.playing_video_segment = 0;
+            return Ok("paused".into());
+        }
+        r.playing_video_key = object_key;
+        r.playing_video_segment = idx;
+        Ok(format!("playing:{idx}"))
     }
 
     async fn send_voice_note(&self, thread_id: String) -> Result<String, Error> {
@@ -1749,20 +1837,23 @@ impl TelepathyApp {
         let now = now_ms() as i64;
         let rand_id = random_bytes(16);
         let rand_key = random_bytes(32);
+        let nonce_raw = random_bytes(24);
         let mut object_id = [0u8; 16];
         let mut media_key = [0u8; 32];
+        let mut nonce24 = [0u8; 24];
         object_id.copy_from_slice(&rand_id[..16]);
         media_key.copy_from_slice(&rand_key[..32]);
+        nonce24.copy_from_slice(&nonce_raw[..24]);
 
         let peaks = compute_waveform_peaks(
             &[
-                0.12, 0.38, 0.85, 0.62, 0.94, 0.41, 0.27, 0.78, 0.55, 0.30, 0.68, 0.19,
+                0.15, 0.42, 0.88, 0.64, 0.95, 0.44, 0.30, 0.80, 0.56, 0.32, 0.72, 0.22,
             ],
             12,
         );
         let object_key = format!("blobs/voice-{}", hex::encode(&object_id[..6]));
         let packed = pack_encrypted_voice_note(
-            b"OggS-opus-encrypted-voice-payload",
+            b"OggS-opus-voice-frame",
             object_key.clone(),
             object_id,
             media_key,
@@ -1774,18 +1865,32 @@ impl TelepathyApp {
 
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
-        let ct_b64 = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            serde_json::to_vec(&packed.manifest).unwrap_or_default(),
-        );
+        let group_root = load_or_create_group_secret(r.sync.store(), &thread_id)?;
+        let epoch_secret = derive_group_epoch_secret(&group_root, &thread_id, 1);
+        let sealed = seal_payload_b64(
+            &epoch_secret,
+            &thread_id,
+            1,
+            "voice-init",
+            nonce24,
+            &DecryptedPayload {
+                kind: MessageKind::VoiceNote,
+                sender_name: "Tu".into(),
+                body: "Messaggio vocale".into(),
+                media: Some(packed.manifest.clone()),
+                reply_to_id: None,
+            },
+        )
+        .map_err(|e| err("E_CRYPTO", e.to_string()))?;
+
         let msg = r
             .sync
             .queue_media_message(
                 &thread_id,
                 MessageKind::VoiceNote,
-                "Nota vocale · 0:06",
+                "Messaggio vocale",
                 packed.manifest.clone(),
-                ct_b64,
+                sealed,
                 now,
             )
             .map_err(|e| err("E_SYNC", e.to_string()))?;
@@ -1795,7 +1900,7 @@ impl TelepathyApp {
         );
         r.encrypted_blobs
             .insert(object_key, (packed.manifest, packed.r2_blob));
-        r.last_action_note = "Nota vocale cifrata salvata e accodata.".into();
+        r.toast_note = "Messaggio vocale inviato".into();
         Ok(msg.id)
     }
 
@@ -1805,10 +1910,8 @@ impl TelepathyApp {
         let r = guard.as_mut().unwrap();
         if r.playing_voice_id == msg_id {
             r.playing_voice_id.clear();
-            r.last_action_note = "Riproduzione nota vocale in pausa.".into();
         } else {
-            r.playing_voice_id = msg_id.clone();
-            r.last_action_note = "Riproduzione nota vocale decifrata in memoria.".into();
+            r.playing_voice_id = msg_id;
         }
         Ok(r.playing_voice_id.clone())
     }
@@ -1823,14 +1926,11 @@ impl TelepathyApp {
                 .store()
                 .get_thread(&thread_id)
                 .map_err(|e| err("E_DB", e.to_string()))?
-                .ok_or_else(|| err("E_THREAD", "Conversazione non trovata"))?;
+                .ok_or_else(|| err("E_THREAD", "Chat non trovata"))?;
             (thread, r.offline_mode, r.auth.clone())
         };
 
         let mut call_id = format!("call_{}", thread.id);
-        let mut provider_label = "Cloudflare Realtime SFU/TURN (Blind SFrame)".to_owned();
-
-        // Request ephemeral ICE/TURN/SFU credentials from signaling backend when online
         if !offline {
             if let Some(sess) = auth_opt {
                 let url = format!("{}/v1/rtc/calls", sess.server_url);
@@ -1850,12 +1950,6 @@ impl TelepathyApp {
                     if resp.status == 200 {
                         if let Ok(creds) = serde_json::from_slice::<RtcCredentials>(&resp.body) {
                             call_id = creds.call_id;
-                            provider_label = format!(
-                                "{:?} ({} ICE · SFrame Ep.{})",
-                                creds.provider,
-                                creds.ice_servers.len(),
-                                creds.sframe_mls_epoch
-                            );
                         }
                     }
                 }
@@ -1868,23 +1962,24 @@ impl TelepathyApp {
 
         let cryptor = SFrameCryptor::from_mls_secret(&epoch_secret, &call_id, thread.mls_epoch)
             .map_err(|e| err("E_SFRAME", e.to_string()))?;
-        let fp = derive_sframe_fingerprint(&epoch_secret, thread.mls_epoch);
+        let code = derive_call_verification_code(&epoch_secret, thread.mls_epoch);
 
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
         r.incoming_call_note.clear();
         r.active_call = Some(ActiveCall {
             call_id: call_id.clone(),
-            thread_title: thread.title.clone(),
+            thread_initials: avatar_initials(&thread.title),
+            avatar_color: avatar_palette_color(&thread.id),
+            thread_title: thread.title,
             with_video,
             muted: false,
             camera_on: with_video,
             mls_epoch: thread.mls_epoch,
-            sframe_fingerprint: fp.clone(),
-            rtc_provider: provider_label,
+            verification_code: code,
             cryptor,
         });
-        r.last_action_note = format!("Chiamata E2EE avviata · SFrame {fp}.");
+        r.toast_note.clear();
         Ok(call_id)
     }
 
@@ -1907,11 +2002,10 @@ impl TelepathyApp {
         let mut seed = [0u8; 32];
         let digest = Sha256::digest(&frame);
         seed.copy_from_slice(&digest);
-        call.sframe_fingerprint = derive_sframe_fingerprint(&seed, call.mls_epoch);
-        let fp = call.sframe_fingerprint.clone();
-        let ep = call.mls_epoch;
-        r.last_action_note = format!("Chiave SFrame ruotata ad epoca {ep} ({fp}).");
-        Ok(fp)
+        call.verification_code = derive_call_verification_code(&seed, call.mls_epoch);
+        let code = call.verification_code.clone();
+        r.toast_note = format!("Codice chiamata aggiornato: {code}");
+        Ok(code)
     }
 
     async fn toggle_call_mute(&self) -> Result<String, Error> {
@@ -1941,11 +2035,13 @@ impl TelepathyApp {
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
         if let Some(call) = r.active_call.take() {
-            r.call_log_summary = format!(
-                "Ultima chiamata: {} (MLS Ep. {} · SFrame {})",
-                call.thread_title, call.mls_epoch, call.sframe_fingerprint
-            );
-            r.last_action_note = "Chiamata terminata; chiavi SFrame azzerate in memoria.".into();
+            let kind = if call.with_video {
+                "Videochiamata"
+            } else {
+                "Chiamata vocale"
+            };
+            r.call_log_summary = format!("{kind} con {} · Terminata", call.thread_title);
+            r.toast_note = "Chiamata terminata".into();
         }
         Ok("ended".into())
     }
@@ -1956,7 +2052,7 @@ impl TelepathyApp {
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
         r.server_url = valid.clone();
-        r.last_action_note = format!("Endpoint backend aggiornato: {valid}");
+        r.toast_note = "Indirizzo server salvato".into();
         Ok(valid)
     }
 
@@ -1965,24 +2061,35 @@ impl TelepathyApp {
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
         r.donation_flag_override = Some(enabled);
-        r.last_action_note = if enabled {
-            "Feature flag ENABLE_EXTERNAL_DONATIONS = true".into()
-        } else {
-            "Feature flag ENABLE_EXTERNAL_DONATIONS = false (modalità App Store/Play)".into()
-        };
-        Ok(r.last_action_note.clone())
+        Ok(if enabled { "enabled" } else { "disabled" }.into())
     }
 }
 
-fn pack_demo_video_blob(
+fn pack_random_demo_video(
     object_key: &str,
+    existing: &EncryptedMediaManifest,
 ) -> Result<telepathy_crypto::media::PackedEncryptedMedia, Error> {
+    let mut object_id = [0u8; 16];
+    let mut media_key = [0u8; 32];
+    if let Ok(decoded_key) = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &existing.media_key_b64,
+    ) {
+        if decoded_key.len() == 32 {
+            media_key.copy_from_slice(&decoded_key);
+        }
+    }
+    if let Ok(decoded_id) = hex::decode(&existing.object_id_hex) {
+        if decoded_id.len() == 16 {
+            object_id.copy_from_slice(&decoded_id);
+        }
+    }
     pack_encrypted_fmp4(
         &build_demo_fmp4(),
         VideoPackParams {
             object_key: object_key.to_owned(),
-            object_id: [0x24u8; 16],
-            media_key: [0x5Au8; 32],
+            object_id,
+            media_key,
             mime_type: "video/mp4".into(),
             duration_ms: 4000,
             width: Some(1280),
@@ -2002,116 +2109,186 @@ fn seed_initial_data(
 ) -> Result<(), Error> {
     let threads = [
         ChatThread {
-            id: "thr_family".into(),
-            title: "Famiglia".into(),
+            id: "thr_home".into(),
+            title: "Casa".into(),
             is_group: true,
             member_count: 5,
-            mls_epoch: 3,
+            mls_epoch: 1,
             safety_number: safety_number.to_owned(),
-            last_message_preview: "Video delle vacanze pronto in fMP4 cifrato!".into(),
-            last_activity_ms: now_ms,
-            unread_count: 1,
-            muted: false,
-        },
-        ChatThread {
-            id: "thr_friends".into(),
-            title: "Amici Stretti".into(),
-            is_group: true,
-            member_count: 4,
-            mls_epoch: 2,
-            safety_number: safety_number.to_owned(),
-            last_message_preview: "Ci sentiamo stasera in videochiamata SFrame?".into(),
+            last_message_preview: "Messaggio vocale · 0:05".into(),
             last_activity_ms: now_ms - 60_000,
             unread_count: 0,
             muted: false,
         },
         ChatThread {
+            id: "thr_friends".into(),
+            title: "Amici".into(),
+            is_group: true,
+            member_count: 4,
+            mls_epoch: 1,
+            safety_number: safety_number.to_owned(),
+            last_message_preview: "Ci sentiamo stasera in videochiamata?".into(),
+            last_activity_ms: now_ms - 45 * 60_000,
+            unread_count: 0,
+            muted: false,
+        },
+        ChatThread {
+            id: "thr_direct".into(),
+            title: "Sara".into(),
+            is_group: false,
+            member_count: 2,
+            mls_epoch: 1,
+            safety_number: safety_number.to_owned(),
+            last_message_preview: "Perfetto, ci vediamo alle 19!".into(),
+            last_activity_ms: now_ms - 3 * 3600_000,
+            unread_count: 0,
+            muted: false,
+        },
+        ChatThread {
             id: "thr_notes".into(),
-            title: "Archivio Personale".into(),
+            title: "Messaggi salvati".into(),
             is_group: false,
             member_count: 1,
             mls_epoch: 1,
             safety_number: safety_number.to_owned(),
-            last_message_preview: "Vault locale cifrato pronto.".into(),
-            last_activity_ms: now_ms - 120_000,
+            last_message_preview: "Appunti e promemoria privati".into(),
+            last_activity_ms: now_ms - 90_000_000,
             unread_count: 0,
             muted: false,
         },
     ];
 
     for t in &threads {
+        let _ = load_or_create_group_secret(store, &t.id);
         store
             .upsert_thread(t)
             .map_err(|e| err("E_DB", e.to_string()))?;
     }
 
-    let video_packed = pack_demo_video_blob("blobs/demo-family-clip")?;
+    // Generate CSPRNG media keys for initial sample clips (zero deterministic repo keys)
+    let vid_id_raw = random_bytes(16);
+    let vid_key_raw = random_bytes(32);
+    let mut vid_id = [0u8; 16];
+    let mut vid_key = [0u8; 32];
+    vid_id.copy_from_slice(&vid_id_raw[..16]);
+    vid_key.copy_from_slice(&vid_key_raw[..32]);
+
+    let video_packed = pack_encrypted_fmp4(
+        &build_demo_fmp4(),
+        VideoPackParams {
+            object_key: "blobs/sample-clip".into(),
+            object_id: vid_id,
+            media_key: vid_key,
+            mime_type: "video/mp4".into(),
+            duration_ms: 4000,
+            width: Some(1280),
+            height: Some(720),
+            inline_thumbnail_b64: Some("dGh1bWI=".into()),
+        },
+    )
+    .map_err(|e| err("E_MEDIA", e.to_string()))?;
+
+    let vox_id_raw = random_bytes(16);
+    let vox_key_raw = random_bytes(32);
+    let mut vox_id = [0u8; 16];
+    let mut vox_key = [0u8; 32];
+    vox_id.copy_from_slice(&vox_id_raw[..16]);
+    vox_key.copy_from_slice(&vox_key_raw[..32]);
+
     let voice_packed = pack_encrypted_voice_note(
-        b"OggS-demo-voice-note",
-        "blobs/demo-family-voice".into(),
-        [0x33u8; 16],
-        [0x7Bu8; 32],
+        b"OggS-sample-voice",
+        "blobs/sample-voice".into(),
+        vox_id,
+        vox_key,
         "audio/ogg".into(),
         5200,
-        vec![20, 45, 80, 95, 65, 40, 88, 72, 35, 60, 30, 15],
+        vec![24, 52, 84, 96, 68, 42, 90, 74, 38, 62, 34, 18],
     )
     .map_err(|e| err("E_VOICE", e.to_string()))?;
 
     let initial_messages = [
         ChatMessage {
             id: "msg_seed_1".into(),
-            thread_id: "thr_family".into(),
-            sender_id: "usr_elena".into(),
-            sender_name: "Elena".into(),
+            thread_id: "thr_home".into(),
+            sender_id: "usr_sara".into(),
+            sender_name: "Sara".into(),
             is_mine: false,
             kind: MessageKind::Text,
-            body: "Benvenuti su Telepathy! Tutto cifrato end-to-end con OpenMLS.".into(),
+            body: "Ciao a tutti! A che ora ci vediamo per cena stasera?".into(),
             media: None,
-            created_at_ms: now_ms - 30_000,
+            created_at_ms: now_ms - 12 * 60_000,
             server_seq: Some(1),
             delivery_state: DeliveryState::Read,
             reply_to_id: None,
         },
         ChatMessage {
             id: "msg_seed_2".into(),
-            thread_id: "thr_family".into(),
-            sender_id: "usr_marco".into(),
-            sender_name: "Marco".into(),
+            thread_id: "thr_home".into(),
+            sender_id: "usr_alex".into(),
+            sender_name: "Alex".into(),
             is_mine: false,
             kind: MessageKind::VideoClip,
-            body: "Video delle vacanze pronto in fMP4 cifrato!".into(),
+            body: "Tramonto dalla terrazza, si vede benissimo!".into(),
             media: Some(video_packed.manifest.clone()),
-            created_at_ms: now_ms - 20_000,
+            created_at_ms: now_ms - 6 * 60_000,
             server_seq: Some(2),
             delivery_state: DeliveryState::Delivered,
             reply_to_id: None,
         },
         ChatMessage {
             id: "msg_seed_3".into(),
-            thread_id: "thr_family".into(),
-            sender_id: "usr_elena".into(),
-            sender_name: "Elena".into(),
-            is_mine: false,
-            kind: MessageKind::VoiceNote,
-            body: "Nota vocale · 0:05".into(),
-            media: Some(voice_packed.manifest.clone()),
-            created_at_ms: now_ms - 10_000,
+            thread_id: "thr_home".into(),
+            sender_id: "usr_local".into(),
+            sender_name: "Tu".into(),
+            is_mine: true,
+            kind: MessageKind::Text,
+            body: "Spettacolo! Arrivo verso le 20:15 con il dolce.".into(),
+            media: None,
+            created_at_ms: now_ms - 3 * 60_000,
             server_seq: Some(3),
-            delivery_state: DeliveryState::Delivered,
+            delivery_state: DeliveryState::Read,
             reply_to_id: None,
         },
         ChatMessage {
             id: "msg_seed_4".into(),
-            thread_id: "thr_friends".into(),
-            sender_id: "usr_luca".into(),
-            sender_name: "Luca".into(),
+            thread_id: "thr_home".into(),
+            sender_id: "usr_sara".into(),
+            sender_name: "Sara".into(),
             is_mine: false,
-            kind: MessageKind::Text,
-            body: "Ci sentiamo stasera in videochiamata SFrame?".into(),
-            media: None,
+            kind: MessageKind::VoiceNote,
+            body: "Messaggio vocale".into(),
+            media: Some(voice_packed.manifest.clone()),
             created_at_ms: now_ms - 60_000,
             server_seq: Some(4),
             delivery_state: DeliveryState::Delivered,
+            reply_to_id: None,
+        },
+        ChatMessage {
+            id: "msg_seed_5".into(),
+            thread_id: "thr_friends".into(),
+            sender_id: "usr_matteo".into(),
+            sender_name: "Matteo".into(),
+            is_mine: false,
+            kind: MessageKind::Text,
+            body: "Ci sentiamo stasera in videochiamata?".into(),
+            media: None,
+            created_at_ms: now_ms - 45 * 60_000,
+            server_seq: Some(5),
+            delivery_state: DeliveryState::Delivered,
+            reply_to_id: None,
+        },
+        ChatMessage {
+            id: "msg_seed_6".into(),
+            thread_id: "thr_direct".into(),
+            sender_id: "usr_sara".into(),
+            sender_name: "Sara".into(),
+            is_mine: false,
+            kind: MessageKind::Text,
+            body: "Perfetto, ci vediamo alle 19!".into(),
+            media: None,
+            created_at_ms: now_ms - 3 * 3600_000,
+            server_seq: Some(6),
+            delivery_state: DeliveryState::Read,
             reply_to_id: None,
         },
     ];
@@ -2119,22 +2296,22 @@ fn seed_initial_data(
     for m in initial_messages {
         let _ = store.ingest_inbound_message(&m);
     }
-    let _ = store.set_sync_cursor(4);
+    let _ = store.set_sync_cursor(6);
 
     known_manifests.insert(
-        "blobs/demo-family-clip".into(),
-        ("thr_family".into(), video_packed.manifest.clone()),
+        "blobs/sample-clip".into(),
+        ("thr_home".into(), video_packed.manifest.clone()),
     );
     known_manifests.insert(
-        "blobs/demo-family-voice".into(),
-        ("thr_family".into(), voice_packed.manifest.clone()),
+        "blobs/sample-voice".into(),
+        ("thr_home".into(), voice_packed.manifest.clone()),
     );
     encrypted_blobs.insert(
-        "blobs/demo-family-clip".into(),
+        "blobs/sample-clip".into(),
         (video_packed.manifest, video_packed.r2_blob),
     );
     encrypted_blobs.insert(
-        "blobs/demo-family-voice".into(),
+        "blobs/sample-voice".into(),
         (voice_packed.manifest, voice_packed.r2_blob),
     );
     Ok(())

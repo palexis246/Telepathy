@@ -1,14 +1,24 @@
 use prepareEncryptedStream, seekSegment, playbackCapabilities from "local/media-player"
 use startCallSession, rotateSFrameKey, setCallControls, endCallSession from "local/rtc-call"
+use { SpringIcon, SpringRow, SpringTab, AttachClosed, AttachOpen, MsgEnter, DrawerEnter, SonarRingOuter, SonarRingInner, PulseHalo, WaveBarA, WaveBarB, WaveBarC } from "./motion.contract" by platform
+
+type Viewport = {
+  width: number,
+  height: number,
+  prefersReducedMotion: bool,
+}
 
 type ThreadRow = {
   id: string,
   title: string,
+  initials: string,
+  avatarColor: string,
   isGroup: bool,
   memberCount: number,
-  mlsEpoch: number,
+  subtitle: string,
   safetyNumber: string,
   preview: string,
+  timeLabel: string,
   unread: number,
 }
 
@@ -16,29 +26,31 @@ type MessageRow = {
   id: string,
   threadId: string,
   senderName: string,
+  senderInitials: string,
+  senderColor: string,
   isMine: bool,
   kind: string,
   body: string,
-  deliveryLabel: string,
+  timeLabel: string,
+  deliveryGlyph: string,
   deliveryCode: string,
   mediaObjectKey: string,
   mediaSegments: number,
   mediaDurationMs: number,
-  mediaResolution: string,
+  mediaDurationText: string,
   waveformText: string,
 }
 
 type AppStatus = {
   offlineMode: bool,
   pendingOutbox: number,
-  syncCursor: number,
-  vaultBackend: string,
-  socketState: string,
+  connectionLabel: string,
   signedInUser: string,
   typingIndicator: string,
   incomingCallNote: string,
-  lastActionNote: string,
-  activeVideoStatus: string,
+  toastNote: string,
+  playingVideoKey: string,
+  playingVideoSegment: number,
   playingVoiceId: string,
 }
 
@@ -46,44 +58,50 @@ type CallSnapshot = {
   active: bool,
   callId: string,
   threadTitle: string,
+  threadInitials: string,
+  avatarColor: string,
   withVideo: bool,
   muted: bool,
   cameraOn: bool,
-  mlsEpoch: number,
-  sframeFingerprint: string,
-  rtcProvider: string,
+  verificationCode: string,
   incomingCallNote: string,
   callLogSummary: string,
 }
 
 type SettingsSnapshot = {
   displayName: string,
-  deviceId: string,
   signedIn: bool,
   authUsername: string,
   serverUrl: string,
-  socketState: string,
-  keyPackagesUploaded: number,
-  vaultSummary: string,
-  mlsCiphersuite: string,
+  connectionLabel: string,
+  storageNote: string,
+  privacyNote: string,
   safetyNumber: string,
   tierLabel: string,
-  instanceModeLabel: string,
-  entitlementLimits: string,
+  planNote: string,
   supporterBadge: bool,
   enableExternalDonations: bool,
   platformLabel: string,
 }
 
-fn deliveryColor(code: string) -> string:
-  (code == "queued_offline" ? "light-dark(#9a5b13, #f7c97e)" :
-    code == "sending" ? "light-dark(#2c5ea8, #9ec5ff)" :
-    code == "failed" ? "light-dark(#b42318, #fda29b)" :
-    "light-dark(#0f766e, #5eead4)")
+fn glyphColor(code: string) -> string:
+  (code == "read" ? "light-dark(#0284c7, #38bdf8)" :
+    code == "pending" ? "light-dark(#b45309, #fbbf24)" :
+    code == "failed" ? "light-dark(#dc2626, #f87171)" :
+    "light-dark(#0f766e, #99f6e4)")
 
 component Telepathy:
+  resource viewport = exactViewport() as shape Viewport
+
   state activeTab = "chats"
-  state selectedThreadId = "thr_family"
+  state selectedThreadId = "thr_home"
+  state mobileInThread = false
+  state showComposeGroup = false
+  state showAttachTray = false
+  state showSafetyPanel = false
+  state showServerDrawer = false
+  state showSafetyDrawer = false
+  state showSyncDrawer = false
   state searchQuery = ""
   state draft = ""
   state newGroupTitle = ""
@@ -92,8 +110,6 @@ component Telepathy:
   state authDisplayName = ""
   state authPassword = ""
   state authInviteCode = ""
-  state playerInfo = ""
-  state rtcInfo = ""
 
   resource status = appStatus() as shape AppStatus
   resource threads = listThreads(searchQuery) as shape ThreadRow[] else empty()
@@ -114,35 +130,42 @@ component Telepathy:
   mutation callActionOut as shape string refreshes call, status
   mutation settingsOut as shape string refreshes settings, status
 
-  mutation nativeMediaPrepare as shape string then captureMediaPrepare
-  mutation nativeMediaSeek as shape string then captureMediaSeek
-  mutation nativeMediaCaps as shape string then captureMediaCaps
-  mutation nativeRtcStart as shape string then captureRtcStart
-  mutation nativeRtcRotate as shape string then captureRtcRotate
-  mutation nativeRtcControls as shape string then captureRtcControls
-  mutation nativeRtcEnd as shape string then captureRtcEnd
+  mutation nativeMediaPrepare as shape string
+  mutation nativeMediaSeek as shape string
+  mutation nativeMediaCaps as shape string
+  mutation nativeRtcStart as shape string
+  mutation nativeRtcRotate as shape string
+  mutation nativeRtcControls as shape string
+  mutation nativeRtcEnd as shape string
+
+  derive isDesktop = viewport.width >= 768
+  derive still = viewport.prefersReducedMotion
+  derive hasDraft = draft.trim() != ""
 
   derive currentThread = threads.slice(0, 200).find(t => t.id == selectedThreadId) ?? ThreadRow(
-    id="thr_family",
-    title="Famiglia",
+    id="thr_home",
+    title="Casa",
+    initials="CA",
+    avatarColor="#0d9488",
     isGroup=true,
-    memberCount=4,
-    mlsEpoch=1,
+    memberCount=5,
+    subtitle="5 membri · Crittografato",
     safetyNumber="",
     preview="",
+    timeLabel="Ora",
     unread=0,
   )
 
   derive problem = match failure(authOut) {
-    case some(f) => `${f.code}: ${f.message}`,
+    case some(f) => f.message,
     case none => match failure(sendOut) {
-      case some(f) => `${f.code}: ${f.message}`,
+      case some(f) => f.message,
       case none => match failure(syncOut) {
-        case some(f) => `${f.code}: ${f.message}`,
+        case some(f) => f.message,
         case none => match failure(videoOut) {
-          case some(f) => `${f.code}: ${f.message}`,
+          case some(f) => f.message,
           case none => match failure(seekOut) {
-            case some(f) => `${f.code}: ${f.message}`,
+            case some(f) => f.message,
             case none => ""
           }
         }
@@ -152,16 +175,48 @@ component Telepathy:
 
   action openTab(tab: string):
     activeTab = tab
+    showAttachTray = false
+    showSafetyPanel = false
+    if tab != "chats":
+      mobileInThread = false
 
   action selectThread(id: string):
     selectedThreadId = id
     activeTab = "chats"
+    mobileInThread = true
+    showAttachTray = false
+    showSafetyPanel = false
+
+  action leaveMobileThread:
+    mobileInThread = false
+    showAttachTray = false
+    showSafetyPanel = false
+
+  action toggleComposeGroup:
+    showComposeGroup = !showComposeGroup
+
+  action toggleAttachTray:
+    showAttachTray = !showAttachTray
+
+  action toggleSafetyPanel:
+    showSafetyPanel = !showSafetyPanel
+
+  action onToggleServerDrawer(e: ToggleEvent):
+    showServerDrawer = e.newState == "open"
+
+  action onToggleSafetyDrawer(e: ToggleEvent):
+    showSafetyDrawer = e.newState == "open"
+
+  action onToggleSyncDrawer(e: ToggleEvent):
+    showSyncDrawer = e.newState == "open"
 
   action selectCreatedGroup:
     match groupOut:
       some(newId):
         if newId != "":
           selectedThreadId = newId
+          mobileInThread = true
+          showComposeGroup = false
       none:
         selectedThreadId = selectedThreadId
 
@@ -215,7 +270,19 @@ component Telepathy:
     if draft.trim() != "" && !pending(sendOut):
       let text = draft
       draft = ""
+      showAttachTray = false
       send sendOut = sendText(selectedThreadId, text)
+
+  action doPrimaryComposerAction:
+    if draft.trim() != "":
+      if !pending(sendOut):
+        let text = draft
+        draft = ""
+        showAttachTray = false
+        send sendOut = sendText(selectedThreadId, text)
+    else:
+      showAttachTray = false
+      send voiceOut = sendVoiceNote(selectedThreadId)
 
   action doToggleOffline:
     send offlineOut = setOfflineMode(!status.offlineMode)
@@ -224,7 +291,8 @@ component Telepathy:
     send syncOut = syncOutbox()
 
   action doAttachVideo:
-    send videoOut = sendVideoClip(selectedThreadId, "Clip HD istantaneo")
+    showAttachTray = false
+    send videoOut = sendVideoClip(selectedThreadId, "Video condiviso")
     send nativeMediaCaps = playbackCapabilities()
 
   action doPlayVideo(objectKey: string, totalSegments: number, durationMs: number):
@@ -240,6 +308,7 @@ component Telepathy:
     send nativeMediaSeek = seekSegment(objectKey=objectKey, segmentIndex=segIdx)
 
   action doSendVoice:
+    showAttachTray = false
     send voiceOut = sendVoiceNote(selectedThreadId)
 
   action doToggleVoice(msgId: string):
@@ -247,20 +316,24 @@ component Telepathy:
 
   action doStartAudioCall:
     activeTab = "calls"
+    mobileInThread = false
+    showAttachTray = false
     send callActionOut = startCall(selectedThreadId, false)
     send nativeRtcStart = startCallSession(
       callId=`call-${selectedThreadId}`,
-      provider="cloudflare_realtime",
+      provider="realtime",
       sframeKeyFingerprint=currentThread.safetyNumber.slice(0, 11),
       withVideo=false,
     )
 
   action doStartVideoCall:
     activeTab = "calls"
+    mobileInThread = false
+    showAttachTray = false
     send callActionOut = startCall(selectedThreadId, true)
     send nativeRtcStart = startCallSession(
       callId=`call-${selectedThreadId}`,
-      provider="cloudflare_realtime",
+      provider="realtime",
       sframeKeyFingerprint=currentThread.safetyNumber.slice(0, 11),
       withVideo=true,
     )
@@ -281,12 +354,12 @@ component Telepathy:
       cameraOn=!call.cameraOn,
     )
 
-  action doRotateSFrame:
+  action doRotateCallCode:
     send callActionOut = rotateCallKey()
     send nativeRtcRotate = rotateSFrameKey(
       callId=call.callId,
-      nextEpoch=call.mlsEpoch + 1,
-      sframeKeyFingerprint=call.sframeFingerprint,
+      nextEpoch=2,
+      sframeKeyFingerprint=call.verificationCode,
     )
 
   action doEndCall:
@@ -299,790 +372,1277 @@ component Telepathy:
   action doToggleDonationsPreview:
     send settingsOut = setDonationFlagOverride(!settings.enableExternalDonations)
 
-  action captureMediaPrepare:
-    playerInfo = nativeMediaPrepare ?? playerInfo
-
-  action captureMediaSeek:
-    playerInfo = nativeMediaSeek ?? playerInfo
-
-  action captureMediaCaps:
-    playerInfo = nativeMediaCaps ?? playerInfo
-
-  action captureRtcStart:
-    rtcInfo = nativeRtcStart ?? rtcInfo
-
-  action captureRtcRotate:
-    rtcInfo = nativeRtcRotate ?? rtcInfo
-
-  action captureRtcControls:
-    rtcInfo = nativeRtcControls ?? rtcInfo
-
-  action captureRtcEnd:
-    rtcInfo = nativeRtcEnd ?? rtcInfo
-
   view:
-    column width="100%" height="100%" padding=12 gap=10 box-sizing="border-box" background-color="light-dark(#f4f6f9, #10131a)":
+    column width="100%" height="100%" box-sizing="border-box" background-color="light-dark(#eef2f7, #0b1018)":
       head title="Telepathy"
 
-      row align-items="center" flex-wrap="wrap" gap=8 flex-shrink=0 width="100%" max-width=1120 align-self="center":
-        text "Telepathy" font-size="max(20px, 1.25rem)"
-          font-weight=700
-          color="light-dark(#0f172a, #f1f5f9)"
-          testId="app-title"
-        text "E2EE · MLS" font-size="max(12px, 0.75rem)"
-          font-weight=600
-          padding="3px 8px"
-          border-radius=12
-          background-color="light-dark(#ccfbf1, #134e4a)"
-          color="light-dark(#0f766e, #99f6e4)"
-          testId="e2ee-badge"
-        text (status.offlineMode ? "Offline" : "Online") font-size="max(12px, 0.75rem)"
-          font-weight=600
-          padding="3px 8px"
-          border-radius=12
-          background-color=(status.offlineMode ? "light-dark(#fef3c7, #451a03)" : "light-dark(#dbeafe, #1e3a8a)")
-          color=(status.offlineMode ? "light-dark(#92400e, #fcd34d)" : "light-dark(#1d4ed8, #bfdbfe)")
-          testId="network-badge"
-        text status.socketState font-size="max(11px, 0.6875rem)"
-          font-weight=600
-          padding="3px 8px"
-          border-radius=12
-          background-color="light-dark(#e2e8f0, #1e293b)"
-          color="light-dark(#334155, #cbd5e1)"
-          testId="socket-badge"
-        text (status.signedInUser == "Locale" ? `In coda: ${status.pendingOutbox}` : `${status.signedInUser} · In coda: ${status.pendingOutbox}`) font-size="max(12px, 0.75rem)"
-          font-weight=600
-          color="light-dark(#475569, #cbd5e1)"
-          flex=1
-          min-width="5rem"
-          testId="outbox-count"
-        button (status.offlineMode ? "Torna online" : "Simula offline") press=doToggleOffline
-          testId="toggle-offline"
-          min-height=30
-          padding="0 10px"
-          appearance="none"
-          display="flex"
-          align-items="center"
-          justify-content="center"
-          font-size="max(12px, 0.75rem)"
-          font-weight=600
-          border-radius=6
-          background-color="light-dark(#e2e8f0, #1e293b)"
-          color="light-dark(#0f172a, #e2e8f0)"
-        button "Sincronizza" press=doSync
-          testId="sync-now"
-          min-height=30
-          padding="0 10px"
-          appearance="none"
-          display="flex"
-          align-items="center"
-          justify-content="center"
-          font-size="max(12px, 0.75rem)"
-          font-weight=600
-          border-radius=6
-          background-color="light-dark(#0f766e, #14b8a6)"
-          color="light-dark(#ffffff, #042f2e)"
-
-      row role="tablist" gap=6 flex-shrink=0 width="100%" max-width=1120 align-self="center":
-        button "Chat" role="tab"
-          aria-selected=(activeTab == "chats")
-          press=openTab("chats")
-          testId="tab-chats"
-          flex=1
-          min-height=34
-          appearance="none"
-          display="flex"
-          align-items="center"
-          justify-content="center"
-          font-size="max(13px, 0.8125rem)"
-          font-weight=600
-          border-radius=8
-          background-color=(activeTab == "chats" ? "light-dark(#0f172a, #e2e8f0)" : "light-dark(#e2e8f0, #1e293b)")
-          color=(activeTab == "chats" ? "light-dark(#ffffff, #0f172a)" : "light-dark(#334155, #cbd5e1)")
-        button (call.active ? "Chiamate (Attiva)" : "Chiamate") role="tab"
-          aria-selected=(activeTab == "calls")
-          press=openTab("calls")
-          testId="tab-calls"
-          flex=1
-          min-height=34
-          appearance="none"
-          display="flex"
-          align-items="center"
-          justify-content="center"
-          font-size="max(13px, 0.8125rem)"
-          font-weight=600
-          border-radius=8
-          background-color=(activeTab == "calls" ? "light-dark(#0f172a, #e2e8f0)" : "light-dark(#e2e8f0, #1e293b)")
-          color=(activeTab == "calls" ? "light-dark(#ffffff, #0f172a)" : "light-dark(#334155, #cbd5e1)")
-        button "Impostazioni" role="tab"
-          aria-selected=(activeTab == "settings")
-          press=openTab("settings")
-          testId="tab-settings"
-          flex=1
-          min-height=34
-          appearance="none"
-          display="flex"
-          align-items="center"
-          justify-content="center"
-          font-size="max(13px, 0.8125rem)"
-          font-weight=600
-          border-radius=8
-          background-color=(activeTab == "settings" ? "light-dark(#0f172a, #e2e8f0)" : "light-dark(#e2e8f0, #1e293b)")
-          color=(activeTab == "settings" ? "light-dark(#ffffff, #0f172a)" : "light-dark(#334155, #cbd5e1)")
-
-      if problem != "":
-        text problem font-size="max(12px, 0.75rem)"
-          color="light-dark(#b42318, #fda29b)"
-          width="100%"
-          max-width=1120
-          align-self="center"
-          testId="problem"
-
-      if status.incomingCallNote != "":
-        row align-items="center" gap=8 padding="6px 10px" box-sizing="border-box" border-radius=8 background-color="light-dark(#dcfce7, #14532d)" width="100%" max-width=1120 align-self="center" flex-shrink=0:
-          text status.incomingCallNote font-size="max(12px, 0.75rem)"
-            font-weight=600
-            color="light-dark(#15803d, #86efac)"
-            flex=1
-            testId="incoming-call-banner"
-          button "Apri chiamata" press=openTab("calls")
-            testId="btn-open-incoming"
-            min-height=28
-            padding="0 10px"
-            appearance="none"
-            display="flex"
-            align-items="center"
-            justify-content="center"
-            font-size="max(12px, 0.75rem)"
-            font-weight=600
-            border-radius=6
-            background-color="light-dark(#15803d, #22c55e)"
-            color="light-dark(#ffffff, #052e16)"
-
-      if status.typingIndicator != "":
-        text status.typingIndicator font-size="max(12px, 0.75rem)"
-          font-weight=600
-          color="light-dark(#0f766e, #5eead4)"
-          width="100%"
-          max-width=1120
-          align-self="center"
-          testId="typing-banner"
-
-      if status.lastActionNote != "":
-        text status.lastActionNote font-size="max(12px, 0.75rem)"
-          color="light-dark(#475569, #94a3b8)"
-          width="100%"
-          max-width=1120
-          align-self="center"
-          testId="status-note"
-
-      if activeTab == "chats":
-        column flex=1 min-height=0 gap=8 width="100%" max-width=1120 align-self="center":
-          row gap=8 align-items="center" flex-wrap="wrap" flex-shrink=0:
-            input value=searchQuery
-              input=editSearch
-              inputmode="search"
-              placeholder="Cerca nei messaggi cifrati (FTS locale)"
-              aria-label="Cerca messaggi"
-              height=34
-              padding-left=10
-              padding-right=10
-              border-radius=8
-              border="1px solid light-dark(#cbd5e1, #334155)"
-              background-color="light-dark(#ffffff, #0f172a)"
-              color="light-dark(#0f172a, #f8fafc)"
-              flex=2
-              min-width="11rem"
-              testId="search-input"
-            input value=newGroupTitle
-              input=editNewGroup
-              placeholder="Nuovo gruppo MLS…"
-              aria-label="Nome nuovo gruppo MLS"
-              height=34
-              padding-left=10
-              padding-right=10
-              border-radius=8
-              border="1px solid light-dark(#cbd5e1, #334155)"
-              background-color="light-dark(#ffffff, #0f172a)"
-              color="light-dark(#0f172a, #f8fafc)"
-              flex=1
-              min-width="9rem"
-              testId="new-group-input"
-            button "+ Gruppo" press=doCreateGroup
-              disabled=pending(groupOut)
-              testId="btn-create-group"
-              min-height=34
-              padding="0 10px"
-              appearance="none"
-              display="flex"
-              align-items="center"
-              justify-content="center"
-              font-size="max(12px, 0.75rem)"
-              font-weight=600
-              border-radius=8
-              background-color="light-dark(#e2e8f0, #1e293b)"
-              color="light-dark(#0f172a, #e2e8f0)"
-            text status.vaultBackend font-size="max(11px, 0.6875rem)"
-              color="light-dark(#64748b, #94a3b8)"
-              testId="vault-backend"
-
-          row gap=6 flex-wrap="wrap" flex-shrink=0:
-            for th in threads.slice(0, 5) key=th.id:
-              button `${th.title} (Ep.${th.mlsEpoch})` press=selectThread(th.id)
-                testId=`thread-${th.id}`
-                flex=1
-                min-width="6.5rem"
-                min-height=34
-                padding="0 8px"
+      row flex=1 min-height=0 width="100%":
+        // =====================================================================
+        // LEFT PANE: Desktop permanent sidebar OR Mobile Chat List
+        // =====================================================================
+        if isDesktop || (activeTab == "chats" && !mobileInThread):
+          column width=(isDesktop ? 344 : "100%"):
+            height="100%"
+            flex-shrink=0
+            background-color="light-dark(#ffffff, #111824)"
+            border-right=(isDesktop ? "1px solid light-dark(#e2e8f0, #1f2b3d)" : "none")
+            // Sidebar top bar
+            row align-items="center" gap=10 height=60 padding="0 16px" box-sizing="border-box" flex-shrink=0:
+              box width=32 height=32 border-radius=10 background-color="light-dark(#0f766e, #14b8a6)" color="light-dark(#ffffff, #042f2e)" display="flex" align-items="center" justify-content="center":
+                IconShield(size=18)
+              column flex=1 min-width=0 gap=1:
+                text "Telepathy" font-size="max(19px, 1.1875rem)"
+                  font-weight=700
+                  letter-spacing="-0.02em"
+                  color="light-dark(#0f172a, #f8fafc)"
+                  testId="app-title"
+                if status.offlineMode:
+                  text "In attesa di rete…" font-size="max(11px, 0.6875rem)"
+                    font-weight=600
+                    color="light-dark(#b45309, #fbbf24)"
+                    testId="network-badge"
+                elif status.pendingOutbox > 0:
+                  text `Invio in corso (${status.pendingOutbox})…` font-size="max(11px, 0.6875rem)"
+                    font-weight=600
+                    color="light-dark(#0f766e, #5eead4)"
+                    testId="outbox-count"
+              button press=toggleComposeGroup:
+                aria-label="Nuovo gruppo"
+                testId="btn-open-new-group"
+                width=36
+                height="36px"
+                border-radius=18
                 appearance="none"
                 display="flex"
                 align-items="center"
                 justify-content="center"
-                font-size="max(12px, 0.75rem)"
-                font-weight=600
-                border-radius=8
-                background-color=(th.id == selectedThreadId ? "light-dark(#0f766e, #14b8a6)" : "light-dark(#ffffff, #1e293b)")
-                color=(th.id == selectedThreadId ? "light-dark(#ffffff, #042f2e)" : "light-dark(#0f172a, #e2e8f0)")
+                background-color="light-dark(#f1f5f9, #1c2738)"
+                color="light-dark(#0f172a, #e2e8f0)"
+                class=(still ? none : SpringIcon)
+                IconPlus(size=18)
 
-          row align-items="center" flex-wrap="wrap" gap=8 padding="8px 12px" border-radius=10 background-color="light-dark(#ffffff, #1a202c)" flex-shrink=0:
-            column flex=1 min-width="11rem" gap=2:
-              text currentThread.title font-size="max(15px, 0.9375rem)"
-                font-weight=700
-                color="light-dark(#0f172a, #f8fafc)"
-                testId="active-thread-title"
-              text `MLS Epoca ${currentThread.mlsEpoch} · ${currentThread.memberCount} membri · Safety ${currentThread.safetyNumber.slice(0, 17)}` font-size="max(11px, 0.6875rem)"
-                color="light-dark(#64748b, #94a3b8)"
-                testId="active-thread-meta"
-            button "Chiama" press=doStartAudioCall
-              testId="btn-audio-call"
-              min-height=30
-              padding="0 10px"
-              appearance="none"
-              display="flex"
-              align-items="center"
-              justify-content="center"
-              font-size="max(12px, 0.75rem)"
-              font-weight=600
-              border-radius=6
-              background-color="light-dark(#e0f2fe, #1e3a5f)"
-              color="light-dark(#0369a1, #7dd3fc)"
-            button "Video" press=doStartVideoCall
-              testId="btn-video-call"
-              min-height=30
-              padding="0 10px"
-              appearance="none"
-              display="flex"
-              align-items="center"
-              justify-content="center"
-              font-size="max(12px, 0.75rem)"
-              font-weight=600
-              border-radius=6
-              background-color="light-dark(#dcfce7, #14532d)"
-              color="light-dark(#15803d, #86efac)"
-
-          if status.activeVideoStatus != "":
-            column gap=3 padding="8px 10px" border-radius=8 background-color="light-dark(#ecfeff, #164e63)" flex-shrink=0:
-              text status.activeVideoStatus font-size="max(12px, 0.75rem)"
-                font-weight=600
-                color="light-dark(#0e7490, #a5f3fc)"
-                testId="video-player-status"
-              if playerInfo != "":
-                text playerInfo font-size="max(11px, 0.6875rem)"
-                  color="light-dark(#155e75, #67e8f9)"
-                  testId="native-media-status"
-
-          list id="message-list" listStyle="none" virtualized=true estimated-item-height=96 flex=1 min-height=0 testId="message-list":
-            for msg in messages key=msg.id:
-              column width="100%" box-sizing="border-box" padding-bottom=8:
-                column width="100%" padding=10 box-sizing="border-box" gap=6 border-radius=10 background-color=(msg.isMine ? "light-dark(#e6f4f1, #132a2e)" : "light-dark(#ffffff, #1e2433)"):
-                  row align-items="center" gap=8:
-                    text msg.senderName font-size="max(13px, 0.8125rem)"
-                      font-weight=700
-                      color=(msg.isMine ? "light-dark(#0f766e, #5eead4)" : "light-dark(#1d4ed8, #93c5fd)")
-                      flex=1
-                    text msg.deliveryLabel font-size="max(11px, 0.6875rem)"
-                      font-weight=600
-                      color=deliveryColor(msg.deliveryCode)
-                      testId=`delivery-${msg.id}`
-                  text msg.body font-size="max(14px, 0.875rem)"
-                    color="light-dark(#0f172a, #f1f5f9)"
-                    white-space="pre-wrap"
-                    testId=`msg-body-${msg.id}`
-
-                  if msg.kind == "video_clip":
-                    column gap=6 padding=8 border-radius=8 background-color="light-dark(#0f172a, #090d16)":
-                      row align-items="center" gap=8:
-                        text `fMP4 cifrato · ${msg.mediaResolution} · ${msg.mediaSegments} seg · R2 diretto` font-size="max(12px, 0.75rem)"
-                          font-weight=600
-                          color="light-dark(#e2e8f0, #f1f5f9)"
-                          flex=1
-                          testId=`video-meta-${msg.id}`
-                      row gap=6 flex-wrap="wrap":
-                        button "Play istantaneo" press=doPlayVideo(msg.mediaObjectKey, msg.mediaSegments, msg.mediaDurationMs)
-                          testId=`video-play-${msg.id}`
-                          min-height=28
-                          padding="0 10px"
-                          appearance="none"
-                          display="flex"
-                          align-items="center"
-                          justify-content="center"
-                          font-size="max(12px, 0.75rem)"
-                          font-weight=600
-                          border-radius=6
-                          background-color="light-dark(#0d9488, #14b8a6)"
-                          color="light-dark(#ffffff, #042f2e)"
-                        button "Seek Seg 1" press=doSeekVideo(msg.mediaObjectKey, 1)
-                          testId=`video-seek1-${msg.id}`
-                          min-height=28
-                          padding="0 10px"
-                          appearance="none"
-                          display="flex"
-                          align-items="center"
-                          justify-content="center"
-                          font-size="max(12px, 0.75rem)"
-                          font-weight=600
-                          border-radius=6
-                          background-color="light-dark(#1e293b, #334155)"
-                          color="light-dark(#e2e8f0, #f8fafc)"
-                        button "Seek Seg 2" press=doSeekVideo(msg.mediaObjectKey, 2)
-                          testId=`video-seek2-${msg.id}`
-                          min-height=28
-                          padding="0 10px"
-                          appearance="none"
-                          display="flex"
-                          align-items="center"
-                          justify-content="center"
-                          font-size="max(12px, 0.75rem)"
-                          font-weight=600
-                          border-radius=6
-                          background-color="light-dark(#1e293b, #334155)"
-                          color="light-dark(#e2e8f0, #f8fafc)"
-
-                  if msg.kind == "voice_note":
-                    row align-items="center" gap=8 padding=8 border-radius=8 background-color="light-dark(#f1f5f9, #0f172a)":
-                      button (status.playingVoiceId == msg.id ? "Pausa" : "Riproduci") press=doToggleVoice(msg.id)
-                        testId=`voice-play-${msg.id}`
-                        min-height=28
-                        padding="0 10px"
-                        appearance="none"
-                        display="flex"
-                        align-items="center"
-                        justify-content="center"
-                        font-size="max(12px, 0.75rem)"
-                        font-weight=600
-                        border-radius=6
-                        background-color="light-dark(#0f766e, #14b8a6)"
-                        color="light-dark(#ffffff, #042f2e)"
-                      text msg.waveformText font-size="max(12px, 0.75rem)"
-                        color="light-dark(#334155, #cbd5e1)"
-                        flex=1
-                        testId=`voice-wave-${msg.id}`
-
-          row gap=6 align-items="center" flex-wrap="wrap" flex-shrink=0:
-            button "+ Video" press=doAttachVideo
-              testId="btn-attach-video"
-              min-height=36
-              padding="0 10px"
-              appearance="none"
-              display="flex"
-              align-items="center"
-              justify-content="center"
-              font-size="max(12px, 0.75rem)"
-              font-weight=600
-              border-radius=8
-              background-color="light-dark(#e2e8f0, #1e293b)"
-              color="light-dark(#0f172a, #e2e8f0)"
-            button "+ Vocale" press=doSendVoice
-              testId="btn-attach-voice"
-              min-height=36
-              padding="0 10px"
-              appearance="none"
-              display="flex"
-              align-items="center"
-              justify-content="center"
-              font-size="max(12px, 0.75rem)"
-              font-weight=600
-              border-radius=8
-              background-color="light-dark(#e2e8f0, #1e293b)"
-              color="light-dark(#0f172a, #e2e8f0)"
-            input value=draft
-              input=editDraft
-              submit=doSendText
-              placeholder="Scrivi messaggio cifrato (funziona anche offline)..."
-              aria-label="Messaggio"
-              height=36
-              padding-left=10
-              padding-right=10
-              border-radius=8
-              border="1px solid light-dark(#cbd5e1, #334155)"
-              background-color="light-dark(#ffffff, #0f172a)"
-              color="light-dark(#0f172a, #f8fafc)"
-              flex=1
-              min-width="8rem"
-              testId="composer-input"
-            button "Invia" press=doSendText
-              disabled=pending(sendOut)
-              testId="btn-send"
-              min-height=36
-              padding="0 14px"
-              appearance="none"
-              display="flex"
-              align-items="center"
-              justify-content="center"
-              font-size="max(13px, 0.8125rem)"
-              font-weight=600
-              border-radius=8
-              background-color="light-dark(#0f766e, #14b8a6)"
-              color="light-dark(#ffffff, #042f2e)"
-
-      elif activeTab == "calls":
-        scroll flex=1 min-height=0 width="100%" max-width=1120 align-self="center":
-          column gap=12 padding-bottom=20:
-            if call.active:
-              column gap=10 padding=16 border-radius=12 background-color="light-dark(#0f172a, #172033)":
-                text (call.withVideo ? `Videochiamata E2EE · ${call.threadTitle}` : `Chiamata Audio E2EE · ${call.threadTitle}`) font-size="max(18px, 1.125rem)"
-                  font-weight=700
-                  color="light-dark(#f8fafc, #ffffff)"
-                  testId="call-active-title"
-                text `SFrame MLS Epoca ${call.mlsEpoch} · Impronta ${call.sframeFingerprint} · Relay ${call.rtcProvider}` font-size="max(12px, 0.75rem)"
-                  color="light-dark(#5eead4, #99f6e4)"
-                  testId="call-sframe-meta"
-                text (call.muted ? "Microfono disattivato" : "Microfono attivo") font-size="max(13px, 0.8125rem)"
-                  color="light-dark(#cbd5e1, #e2e8f0)"
-                  testId="call-mic-state"
-                text (call.cameraOn ? "Videocamera attiva" : "Videocamera spenta") font-size="max(13px, 0.8125rem)"
-                  color="light-dark(#cbd5e1, #e2e8f0)"
-                  testId="call-cam-state"
-                if rtcInfo != "":
-                  text rtcInfo font-size="max(11px, 0.6875rem)"
-                    color="light-dark(#94a3b8, #cbd5e1)"
-                    testId="native-rtc-status"
-                row gap=8 flex-wrap="wrap":
-                  button (call.muted ? "Riattiva microfono" : "Silenzia") press=doToggleMute
-                    testId="call-btn-mute"
-                    flex=1
-                    min-width="8.5rem"
-                    min-height=36
-                    appearance="none"
-                    display="flex"
-                    align-items="center"
-                    justify-content="center"
-                    font-size="max(13px, 0.8125rem)"
-                    font-weight=600
-                    border-radius=8
-                    background-color="light-dark(#334155, #475569)"
-                    color="light-dark(#f8fafc, #ffffff)"
-                  button (call.cameraOn ? "Spegni video" : "Attiva video") press=doToggleCamera
-                    testId="call-btn-cam"
-                    flex=1
-                    min-width="8.5rem"
-                    min-height=36
-                    appearance="none"
-                    display="flex"
-                    align-items="center"
-                    justify-content="center"
-                    font-size="max(13px, 0.8125rem)"
-                    font-weight=600
-                    border-radius=8
-                    background-color="light-dark(#334155, #475569)"
-                    color="light-dark(#f8fafc, #ffffff)"
-                  button "Ruota chiave SFrame" press=doRotateSFrame
-                    testId="call-btn-ratchet"
-                    flex=1
-                    min-width="8.5rem"
-                    min-height=36
-                    appearance="none"
-                    display="flex"
-                    align-items="center"
-                    justify-content="center"
-                    font-size="max(13px, 0.8125rem)"
-                    font-weight=600
-                    border-radius=8
-                    background-color="light-dark(#0f766e, #14b8a6)"
-                    color="light-dark(#f0fdfa, #042f2e)"
-                  button "Termina" press=doEndCall
-                    testId="call-btn-end"
-                    flex=1
-                    min-width="8.5rem"
-                    min-height=36
-                    appearance="none"
-                    display="flex"
-                    align-items="center"
-                    justify-content="center"
-                    font-size="max(13px, 0.8125rem)"
-                    font-weight=600
-                    border-radius=8
-                    background-color="light-dark(#dc2626, #ef4444)"
-                    color="light-dark(#ffffff, #fef2f2)"
-            else:
-              column gap=10 padding=16 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
-                text "Chiamate e Live Real-Time E2EE (WebRTC + SFrame)" font-size="max(16px, 1rem)"
-                  font-weight=700
+            // Pill Search Input (Telegram / WhatsApp style)
+            row padding="0 14px 10px 14px" box-sizing="border-box" flex-shrink=0:
+              row width="100%" align-items="center" gap=8 height=38 padding="0 12px" box-sizing="border-box" border-radius=19 background-color="light-dark(#f1f5f9, #192333)":
+                box color="light-dark(#64748b, #94a3b8)" display="flex" align-items="center":
+                  IconSearch(size=16)
+                input value=searchQuery
+                  input=editSearch
+                  inputmode="search"
+                  placeholder="Cerca"
+                  aria-label="Cerca chat o messaggi"
+                  height=34
+                  border="none"
+                  background-color="transparent"
                   color="light-dark(#0f172a, #f8fafc)"
-                  testId="calls-idle-title"
-                text "Signaling tramite Mac mini dietro Tailscale Funnel; media relay blind via Cloudflare Realtime SFU/TURN con chiavi SFrame derivate dall'epoca OpenMLS." font-size="max(13px, 0.8125rem)"
-                  color="light-dark(#475569, #94a3b8)"
-                row gap=8 flex-wrap="wrap":
-                  button `Avvia chiamata audio (${currentThread.title})` press=doStartAudioCall
-                    testId="calls-start-audio"
-                    flex=1
-                    min-width="11rem"
-                    min-height=38
-                    appearance="none"
-                    display="flex"
-                    align-items="center"
-                    justify-content="center"
-                    font-size="max(13px, 0.8125rem)"
-                    font-weight=600
-                    border-radius=8
-                    background-color="light-dark(#0f766e, #14b8a6)"
-                    color="light-dark(#ffffff, #042f2e)"
-                  button `Avvia videochiamata (${currentThread.title})` press=doStartVideoCall
-                    testId="calls-start-video"
-                    flex=1
-                    min-width="11rem"
-                    min-height=38
-                    appearance="none"
-                    display="flex"
-                    align-items="center"
-                    justify-content="center"
-                    font-size="max(13px, 0.8125rem)"
-                    font-weight=600
-                    border-radius=8
-                    background-color="light-dark(#1d4ed8, #3b82f6)"
-                    color="light-dark(#ffffff, #eff6ff)"
-                if call.callLogSummary != "":
-                  text call.callLogSummary font-size="max(12px, 0.75rem)"
-                    color="light-dark(#64748b, #94a3b8)"
-                    testId="call-log-summary"
+                  font-size="max(14px, 0.875rem)"
+                  flex=1
+                  min-width=0
+                  testId="search-input"
 
-      else:
-        scroll flex=1 min-height=0 width="100%" max-width=1120 align-self="center":
-          column gap=12 padding-bottom=24:
-            column gap=8 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
-              text "Account & Connessione Server (Tailscale Funnel)" font-size="max(16px, 1rem)"
-                font-weight=700
-                color="light-dark(#0f172a, #f8fafc)"
-              text `Server: ${settings.serverUrl} · Socket: ${settings.socketState} · KeyPackages: ${settings.keyPackagesUploaded}` font-size="max(12px, 0.75rem)"
-                color="light-dark(#64748b, #94a3b8)"
-                testId="settings-server-current"
-              if settings.signedIn:
-                row align-items="center" gap=8:
-                  text `Connesso come @${settings.authUsername} (${settings.displayName})` font-size="max(13px, 0.8125rem)"
-                    font-weight=600
-                    color="light-dark(#0f766e, #5eead4)"
-                    flex=1
-                    testId="settings-signed-in"
-                  button "Disconnetti" press=doSignOut
-                    testId="btn-sign-out"
-                    min-height=32
-                    padding="0 12px"
-                    appearance="none"
-                    display="flex"
-                    align-items="center"
-                    justify-content="center"
-                    font-size="max(12px, 0.75rem)"
-                    font-weight=600
-                    border-radius=8
-                    background-color="light-dark(#fee2e2, #450a0a)"
-                    color="light-dark(#b91c1c, #fca5a5)"
-              else:
-                column gap=6:
-                  row gap=8 flex-wrap="wrap":
-                    input value=serverInput
-                      input=editServer
-                      placeholder="https://<node>.<tailnet>.ts.net"
-                      aria-label="URL server Telepathy"
-                      height=34
-                      padding-left=10
-                      padding-right=10
-                      border-radius=8
-                      border="1px solid light-dark(#cbd5e1, #334155)"
-                      background-color="light-dark(#ffffff, #0f172a)"
-                      color="light-dark(#0f172a, #f8fafc)"
-                      flex=1
-                      min-width="11rem"
-                      testId="settings-server-input"
-                    button "Salva URL" press=doSaveServer
-                      testId="settings-save-server"
-                      min-height=34
-                      padding="0 12px"
-                      appearance="none"
-                      display="flex"
-                      align-items="center"
-                      justify-content="center"
-                      font-size="max(12px, 0.75rem)"
-                      font-weight=600
-                      border-radius=8
-                      background-color="light-dark(#e2e8f0, #334155)"
-                      color="light-dark(#0f172a, #f8fafc)"
-                  row gap=8 flex-wrap="wrap":
-                    input value=authUsername
-                      input=editAuthUser
-                      placeholder="Username"
-                      aria-label="Username"
-                      height=34
-                      padding-left=10
-                      padding-right=10
-                      border-radius=8
-                      border="1px solid light-dark(#cbd5e1, #334155)"
-                      background-color="light-dark(#ffffff, #0f172a)"
-                      color="light-dark(#0f172a, #f8fafc)"
-                      flex=1
-                      min-width="10rem"
-                      testId="auth-username"
-                    input value=authDisplayName
-                      input=editAuthDisplay
-                      placeholder="Nome visualizzato"
-                      aria-label="Nome visualizzato"
-                      height=34
-                      padding-left=10
-                      padding-right=10
-                      border-radius=8
-                      border="1px solid light-dark(#cbd5e1, #334155)"
-                      background-color="light-dark(#ffffff, #0f172a)"
-                      color="light-dark(#0f172a, #f8fafc)"
-                      flex=1
-                      min-width="10rem"
-                      testId="auth-display-name"
-                  row gap=8 flex-wrap="wrap":
-                    input type="password"
-                      value=authPassword
-                      input=editAuthPass
-                      placeholder="Password (>= 8 caratteri)"
-                      aria-label="Password"
-                      height=34
-                      padding-left=10
-                      padding-right=10
-                      border-radius=8
-                      border="1px solid light-dark(#cbd5e1, #334155)"
-                      background-color="light-dark(#ffffff, #0f172a)"
-                      color="light-dark(#0f172a, #f8fafc)"
-                      flex=1
-                      min-width="10rem"
-                      testId="auth-password"
-                    input value=authInviteCode
-                      input=editAuthInvite
-                      placeholder="Codice invito (solo registrazione)"
-                      aria-label="Codice invito"
-                      height=34
-                      padding-left=10
-                      padding-right=10
-                      border-radius=8
-                      border="1px solid light-dark(#cbd5e1, #334155)"
-                      background-color="light-dark(#ffffff, #0f172a)"
-                      color="light-dark(#0f172a, #f8fafc)"
-                      flex=1
-                      min-width="10rem"
-                      testId="auth-invite"
-                  row gap=8 flex-wrap="wrap":
-                    button "Registra con invito" press=doRegister
-                      disabled=pending(authOut)
-                      testId="btn-register"
-                      flex=1
-                      min-width="10rem"
-                      min-height=36
-                      appearance="none"
-                      display="flex"
-                      align-items="center"
-                      justify-content="center"
-                      font-size="max(13px, 0.8125rem)"
-                      font-weight=600
-                      border-radius=8
-                      background-color="light-dark(#0f766e, #14b8a6)"
-                      color="light-dark(#ffffff, #042f2e)"
-                    button "Accedi" press=doSignIn
-                      disabled=pending(authOut)
-                      testId="btn-login"
-                      flex=1
-                      min-width="10rem"
-                      min-height=36
-                      appearance="none"
-                      display="flex"
-                      align-items="center"
-                      justify-content="center"
-                      font-size="max(13px, 0.8125rem)"
-                      font-weight=600
-                      border-radius=8
-                      background-color="light-dark(#1d4ed8, #3b82f6)"
-                      color="light-dark(#ffffff, #eff6ff)"
-
-            column gap=6 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
-              text "Sicurezza E2EE & Vault Locale" font-size="max(16px, 1rem)"
-                font-weight=700
-                color="light-dark(#0f172a, #f8fafc)"
-              text `Utente: ${settings.displayName} · Dispositivo: ${settings.deviceId}` font-size="max(13px, 0.8125rem)"
-                color="light-dark(#334155, #cbd5e1)"
-                testId="settings-identity"
-              text `Storage: ${settings.vaultSummary}` font-size="max(13px, 0.8125rem)"
-                color="light-dark(#334155, #cbd5e1)"
-                testId="settings-vault"
-              text `Ciphersuite: ${settings.mlsCiphersuite}` font-size="max(12px, 0.75rem)"
-                color="light-dark(#64748b, #94a3b8)"
-              text `Safety Number: ${settings.safetyNumber}` font-size="max(12px, 0.75rem)"
-                color="light-dark(#0f766e, #5eead4)"
-                testId="settings-safety"
-
-            column gap=6 padding=14 border-radius=12 background-color="light-dark(#ffffff, #1a202c)":
-              text "Piano & Entitlements (Open-Core)" font-size="max(16px, 1rem)"
-                font-weight=700
-                color="light-dark(#0f172a, #f8fafc)"
-              text `Tier: ${settings.tierLabel} · ${settings.instanceModeLabel}` font-size="max(13px, 0.8125rem)"
-                font-weight=600
-                color="light-dark(#0f766e, #5eead4)"
-                testId="settings-tier"
-              text settings.entitlementLimits font-size="max(12px, 0.75rem)"
-                color="light-dark(#475569, #94a3b8)"
-                testId="settings-limits"
-
-            if settings.enableExternalDonations:
-              column gap=8 padding=16 border-radius=12 border="1px solid light-dark(#cbd5e1, #334155)" background-color="light-dark(#f8fafc, #172033)" testId="support-card":
-                row align-items="center" gap=8:
-                  text "Sostieni il progetto" font-size="max(16px, 1rem)"
-                    font-weight=700
-                    color="light-dark(#0f172a, #f8fafc)"
-                    flex=1
-                    testId="support-card-title"
-                  text (settings.supporterBadge ? "Supporter" : "Open-Core") font-size="max(11px, 0.6875rem)"
-                    font-weight=600
-                    padding="3px 8px"
-                    border-radius=12
-                    background-color="light-dark(#fce7f3, #500724)"
-                    color="light-dark(#be185d, #f9a8d4)"
-                    testId="support-badge"
-                text "Telepathy è gratuito e senza restrizioni nelle istanze private. Se apprezzi privacy E2EE, architettura offline-first e video istantaneo, puoi sostenere lo sviluppo su GitHub Sponsors." font-size="max(13px, 0.8125rem)"
-                  color="light-dark(#475569, #cbd5e1)"
-                row gap=8 align-items="center" flex-wrap="wrap":
-                  link "Sostieni su GitHub Sponsors" href="https://github.com/sponsors/palexis246"
-                    testId="support-external-link"
-                  button "Simula modalità Store (flag OFF)" press=doToggleDonationsPreview
-                    testId="toggle-donations-flag"
-                    min-height=28
-                    padding="0 10px"
-                    appearance="none"
-                    display="flex"
-                    align-items="center"
-                    justify-content="center"
-                    font-size="max(11px, 0.6875rem)"
-                    font-weight=600
-                    border-radius=6
-                    background-color="light-dark(#e2e8f0, #334155)"
-                    color="light-dark(#334155, #e2e8f0)"
-            else:
-              column gap=6 padding=14 border-radius=12 background-color="light-dark(#f1f5f9, #1e293b)" testId="support-store-hidden":
-                text `Donazioni esterne disattivate per compliance store (${settings.platformLabel}).` font-size="max(12px, 0.75rem)"
-                  color="light-dark(#64748b, #94a3b8)"
-                  testId="support-disabled-note"
-                button "Attiva anteprima flag ON" press=doToggleDonationsPreview
-                  testId="toggle-donations-flag"
-                  min-height=28
-                  padding="0 10px"
+            // Collapsible New Group Sheet
+            if showComposeGroup:
+              row gap=8 padding="0 14px 10px 14px" box-sizing="border-box" flex-shrink=0 class=(still ? none : DrawerEnter):
+                input value=newGroupTitle
+                  input=editNewGroup
+                  submit=doCreateGroup
+                  placeholder="Nome nuovo gruppo"
+                  aria-label="Nome nuovo gruppo"
+                  height=36
+                  padding="0 12px"
+                  border-radius=12
+                  border="1px solid light-dark(#cbd5e1, #2a3a52)"
+                  background-color="light-dark(#ffffff, #0f172a)"
+                  color="light-dark(#0f172a, #f8fafc)"
+                  font-size="max(13px, 0.8125rem)"
+                  flex=1
+                  min-width=0
+                  testId="new-group-input"
+                button "Crea" press=doCreateGroup
+                  disabled=pending(groupOut)
+                  testId="btn-create-group"
+                  min-height=36
+                  padding="0 14px"
+                  border-radius=12
                   appearance="none"
                   display="flex"
                   align-items="center"
                   justify-content="center"
-                  font-size="max(11px, 0.6875rem)"
+                  font-size="max(13px, 0.8125rem)"
                   font-weight=600
-                  border-radius=6
-                  background-color="light-dark(#e2e8f0, #334155)"
-                  color="light-dark(#334155, #e2e8f0)"
+                  background-color="light-dark(#0f766e, #14b8a6)"
+                  color="light-dark(#ffffff, #042f2e)"
+
+            // Incoming call pill banner
+            if status.incomingCallNote != "":
+              row align-items="center" gap=8 margin="0 14px 8px 14px" padding="8px 12px" box-sizing="border-box" border-radius=12 background-color="light-dark(#dcfce7, #123c2a)" flex-shrink=0:
+                box color="light-dark(#15803d, #4ade80)" display="flex" align-items="center":
+                  IconPhone(size=16)
+                text status.incomingCallNote font-size="max(12px, 0.75rem)"
+                  font-weight=600
+                  color="light-dark(#15803d, #86efac)"
+                  flex=1
+                  testId="incoming-call-banner"
+                button "Rispondi" press=openTab("calls")
+                  testId="btn-open-incoming"
+                  min-height=28
+                  padding="0 10px"
+                  border-radius=14
+                  appearance="none"
+                  display="flex"
+                  align-items="center"
+                  justify-content="center"
+                  font-size="max(12px, 0.75rem)"
+                  font-weight=600
+                  background-color="light-dark(#16a34a, #22c55e)"
+                  color="light-dark(#ffffff, #052e16)"
+
+            // Scrollable Chat List (Telegram / Signal style)
+            scroll flex=1 min-height=0 width="100%":
+              column width="100%" padding="2px 8px 12px 8px" box-sizing="border-box" gap=2:
+                for th in threads key=th.id:
+                  button press=selectThread(th.id):
+                    testId=`thread-${th.id}`
+                    width="100%"
+                    padding="10px 10px"
+                    box-sizing="border-box"
+                    border-radius=14
+                    appearance="none"
+                    display="flex"
+                    flex-direction="row"
+                    align-items="center"
+                    gap=12
+                    text-align="left"
+                    background-color=(isDesktop && activeTab == "chats" && th.id == selectedThreadId ? "light-dark(#e6f4f1, #19293a)" : "transparent")
+                    class=(still ? none : SpringRow)
+                    // Circular colored avatar
+                    box width=46 height=46 border-radius=23 flex-shrink=0 background-color=th.avatarColor display="flex" align-items="center" justify-content="center":
+                      text th.initials font-size="max(15px, 0.9375rem)"
+                        font-weight=700
+                        color="light-dark(#ffffff, #f8fafc)"
+                    // Name, time, preview, unread badge
+                    column flex=1 min-width=0 gap=3:
+                      row width="100%" align-items="center" gap=8:
+                        text th.title font-size="max(15px, 0.9375rem)"
+                          font-weight=600
+                          color="light-dark(#0f172a, #f8fafc)"
+                          flex=1
+                          line-clamp=1
+                        text th.timeLabel font-size="max(11px, 0.6875rem)"
+                          font-weight=500
+                          color=(th.unread > 0 ? "light-dark(#0f766e, #2dd4bf)" : "light-dark(#64748b, #94a3b8)")
+                      row width="100%" align-items="center" gap=8:
+                        text th.preview font-size="max(13px, 0.8125rem)"
+                          color="light-dark(#64748b, #94a3b8)"
+                          flex=1
+                          line-clamp=1
+                        if th.unread > 0:
+                          box min-width=20 height=20 padding="0 6px" box-sizing="border-box" border-radius=10 background-color="light-dark(#0f766e, #14b8a6)" display="flex" align-items="center" justify-content="center":
+                            text `${th.unread}` font-size="max(11px, 0.6875rem)"
+                              font-weight=700
+                              color="light-dark(#ffffff, #042f2e)"
+
+            // Bottom Tab Bar (Desktop sidebar footer + Mobile primary nav)
+            row role="tablist" height=58 padding="6px 8px" box-sizing="border-box" gap=4 border-top="1px solid light-dark(#e2e8f0, #1f2b3d)" background-color="light-dark(#ffffff, #111824)" flex-shrink=0:
+              button role="tab":
+                aria-selected=(activeTab == "chats")
+                press=openTab("chats")
+                testId="tab-chats"
+                flex=1
+                min-height=44
+                border-radius=12
+                appearance="none"
+                display="flex"
+                flex-direction="column"
+                align-items="center"
+                justify-content="center"
+                gap=2
+                background-color=(activeTab == "chats" ? "light-dark(#e6f4f1, #152b30)" : "transparent")
+                color=(activeTab == "chats" ? "light-dark(#0f766e, #2dd4bf)" : "light-dark(#64748b, #94a3b8)")
+                class=(still ? none : SpringTab)
+                IconChat(size=19)
+                text "Chat" font-size="max(11px, 0.6875rem)" font-weight=600
+              button role="tab":
+                aria-selected=(activeTab == "calls")
+                press=openTab("calls")
+                testId="tab-calls"
+                flex=1
+                min-height=44
+                border-radius=12
+                appearance="none"
+                display="flex"
+                flex-direction="column"
+                align-items="center"
+                justify-content="center"
+                gap=2
+                background-color=(activeTab == "calls" ? "light-dark(#e6f4f1, #152b30)" : "transparent")
+                color=(call.active ? "light-dark(#16a34a, #4ade80)" : activeTab == "calls" ? "light-dark(#0f766e, #2dd4bf)" : "light-dark(#64748b, #94a3b8)")
+                class=(still ? none : SpringTab)
+                IconPhone(size=19)
+                text (call.active ? "In chiamata" : "Chiamate") font-size="max(11px, 0.6875rem)"
+                  font-weight=600
+              button role="tab":
+                aria-selected=(activeTab == "settings")
+                press=openTab("settings")
+                testId="tab-settings"
+                flex=1
+                min-height=44
+                border-radius=12
+                appearance="none"
+                display="flex"
+                flex-direction="column"
+                align-items="center"
+                justify-content="center"
+                gap=2
+                background-color=(activeTab == "settings" ? "light-dark(#e6f4f1, #152b30)" : "transparent")
+                color=(activeTab == "settings" ? "light-dark(#0f766e, #2dd4bf)" : "light-dark(#64748b, #94a3b8)")
+                class=(still ? none : SpringTab)
+                IconSettings(size=19)
+                text "Impostazioni" font-size="max(11px, 0.6875rem)" font-weight=600
+
+        // =====================================================================
+        // RIGHT PANE: Conversation Canvas / Calls Stage / Settings
+        // =====================================================================
+        if isDesktop || activeTab != "chats" || mobileInThread:
+          column flex=1 min-width=0 height="100%" background-color="light-dark(#eef2f7, #0b1018)":
+            // Subtle error / status toast pill
+            if problem != "":
+              row justify-content="center" padding="8px 14px 0 14px" box-sizing="border-box" flex-shrink=0:
+                text problem font-size="max(12px, 0.75rem)"
+                  font-weight=600
+                  padding="6px 12px"
+                  border-radius=16
+                  background-color="light-dark(#fee2e2, #450a0a)"
+                  color="light-dark(#b91c1c, #fca5a5)"
+                  testId="problem"
+            elif status.toastNote != "":
+              row justify-content="center" padding="8px 14px 0 14px" box-sizing="border-box" flex-shrink=0:
+                text status.toastNote font-size="max(12px, 0.75rem)"
+                  font-weight=500
+                  padding="5px 12px"
+                  border-radius=16
+                  background-color="light-dark(#e2e8f0, #192333)"
+                  color="light-dark(#334155, #cbd5e1)"
+                  testId="status-note"
+
+            // -----------------------------------------------------------------
+            // CONVERSATION VIEW (Telegram / Signal / WhatsApp style)
+            // -----------------------------------------------------------------
+            if activeTab == "chats":
+              column flex=1 min-height=0 width="100%":
+                // Top Chat Header
+                row align-items="center" gap=10 height=60 padding="0 14px" box-sizing="border-box" background-color="light-dark(#ffffff, #111824)" border-bottom="1px solid light-dark(#e2e8f0, #1f2b3d)" flex-shrink=0:
+                  if !isDesktop:
+                    button press=leaveMobileThread:
+                      aria-label="Torna alle chat"
+                      testId="btn-mobile-back"
+                      width=36
+                      height="36px"
+                      border-radius=18
+                      appearance="none"
+                      display="flex"
+                      align-items="center"
+                      justify-content="center"
+                      background-color="transparent"
+                      color="light-dark(#0f172a, #f8fafc)"
+                      IconBack(size=22)
+                  box width=40 height=40 border-radius=20 flex-shrink=0 background-color=currentThread.avatarColor display="flex" align-items="center" justify-content="center":
+                    text currentThread.initials font-size="max(14px, 0.875rem)"
+                      font-weight=700
+                      color="light-dark(#ffffff, #f8fafc)"
+                  column flex=1 min-width=0 gap=1:
+                    text currentThread.title font-size="max(16px, 1rem)"
+                      font-weight=700
+                      color="light-dark(#0f172a, #f8fafc)"
+                      line-clamp=1
+                      testId="active-thread-title"
+                    if status.typingIndicator != "":
+                      text status.typingIndicator font-size="max(12px, 0.75rem)"
+                        font-weight=600
+                        color="light-dark(#0f766e, #2dd4bf)"
+                        testId="typing-banner"
+                    else:
+                      text currentThread.subtitle font-size="max(12px, 0.75rem)"
+                        color="light-dark(#64748b, #94a3b8)"
+                        line-clamp=1
+                        testId="active-thread-meta"
+                  button press=doStartAudioCall:
+                    aria-label="Chiamata vocale"
+                    testId="btn-audio-call"
+                    width=38
+                    height="38px"
+                    border-radius=19
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    background-color="light-dark(#f1f5f9, #192333)"
+                    color="light-dark(#0f172a, #e2e8f0)"
+                    class=(still ? none : SpringIcon)
+                    IconPhone(size=18)
+                  button press=doStartVideoCall:
+                    aria-label="Videochiamata"
+                    testId="btn-video-call"
+                    width=38
+                    height="38px"
+                    border-radius=19
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    background-color="light-dark(#f1f5f9, #192333)"
+                    color="light-dark(#0f172a, #e2e8f0)"
+                    class=(still ? none : SpringIcon)
+                    IconVideo(size=19)
+                  button press=toggleSafetyPanel:
+                    aria-label="Verifica sicurezza"
+                    testId="btn-safety-info"
+                    width=38
+                    height="38px"
+                    border-radius=19
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    background-color=(showSafetyPanel ? "light-dark(#ccfbf1, #134e4a)" : "light-dark(#f1f5f9, #192333)")
+                    color=(showSafetyPanel ? "light-dark(#0f766e, #5eead4)" : "light-dark(#0f172a, #e2e8f0)")
+                    class=(still ? none : SpringIcon)
+                    IconShield(size=18)
+
+                // Optional Signal-style Safety Code Verification Panel
+                if showSafetyPanel:
+                  column gap=6 margin="10px 16px 0 16px" padding="14px 16px" box-sizing="border-box" border-radius=16 background-color="light-dark(#ffffff, #152030)" border="1px solid light-dark(#cbd5e1, #26354a)" flex-shrink=0 class=(still ? none : DrawerEnter):
+                    row align-items="center" gap=8:
+                      box color="light-dark(#0f766e, #2dd4bf)" display="flex" align-items="center":
+                        IconLock(size=16)
+                      text "Crittografia end-to-end" font-size="max(14px, 0.875rem)"
+                        font-weight=700
+                        color="light-dark(#0f172a, #f8fafc)"
+                        flex=1
+                      button "Chiudi" press=toggleSafetyPanel
+                        appearance="none"
+                        padding="4px 10px"
+                        border-radius=8
+                        background-color="light-dark(#f1f5f9, #243247)"
+                        color="light-dark(#334155, #cbd5e1)"
+                        font-size="max(12px, 0.75rem)"
+                        font-weight=600
+                    text "Confronta questo codice di sicurezza con il contatto per verificare che la chat sia privata." font-size="max(12px, 0.75rem)"
+                      color="light-dark(#64748b, #94a3b8)"
+                    text currentThread.safetyNumber font-size="max(12px, 0.75rem)"
+                      font-family="monospace"
+                      color="light-dark(#0f766e, #5eead4)"
+                      testId="thread-safety-code"
+
+                // Subtle centered WhatsApp/Signal security banner + Today pill
+                row justify-content="center" padding="10px 16px 4px 16px" box-sizing="border-box" flex-shrink=0:
+                  row align-items="center" gap=6 padding="5px 12px" border-radius=16 background-color="light-dark(#e2e8f0, #141d2b)":
+                    box color="light-dark(#0f766e, #2dd4bf)" display="flex" align-items="center":
+                      IconLock(size=12)
+                    text "I messaggi e le chiamate sono protetti end-to-end" font-size="max(11px, 0.6875rem)"
+                      font-weight=500
+                      color="light-dark(#475569, #94a3b8)"
+                      testId="e2ee-badge"
+
+                // Smooth Message Feed (zero virtualization height-gap, instant first paint)
+                scroll id="message-list" flex=1 min-height=0 width="100%" testId="message-list":
+                  column width="100%" padding="8px 16px 14px 16px" box-sizing="border-box" gap=8:
+                    for msg in messages key=msg.id:
+                      column width="100%" box-sizing="border-box" align-items=(msg.isMine ? "flex-end" : "flex-start") class=(still ? none : MsgEnter):
+                        column max-width=(isDesktop ? "68%" : "86%"):
+                          min-width=136
+                          padding="9px 13px"
+                          box-sizing="border-box"
+                          gap=5
+                          border-radius=(msg.isMine ? "18px 18px 5px 18px" : "18px 18px 18px 5px")
+                          background-color=(msg.isMine ? "light-dark(#d9f9ef, #0e5a52)" : "light-dark(#ffffff, #182232)")
+                          border=(msg.isMine ? "none" : "1px solid light-dark(#e2e8f0, #233044)")
+                          // Group sender name on incoming messages
+                          if !msg.isMine && currentThread.isGroup:
+                            text msg.senderName font-size="max(12px, 0.75rem)"
+                              font-weight=700
+                              color="light-dark(#0f766e, #38bdf8)"
+
+                          // Rich Video Player Card (Telegram / WhatsApp style)
+                          if msg.kind == "video_clip":
+                            column width=(isDesktop ? 312 : "100%") min-width=240 gap=6:
+                              column width="100%" height=168 border-radius=12 overflow="hidden" position="relative" background-color="light-dark(#0f2942, #0b1c2e)" justify-content="space-between" padding=10 box-sizing="border-box":
+                                // Layered vector video poster illustration (cross-host safe)
+                                svg width="100%" height=168 viewBox="0 0 320 168" position="absolute" inset=0 aria-hidden=true:
+                                  rect x=0 y=0 width=320 height=168 fill="#0f2942"
+                                  rect x=0
+                                    y=54
+                                    width=320
+                                    height=114
+                                    fill="#134e4a"
+                                    fill-opacity=0.65
+                                  circle cx=248 cy=46 r=34 fill="#f59e0b" fill-opacity=0.16
+                                  circle cx=248 cy=46 r=19 fill="#fbbf24" fill-opacity=0.36
+                                  path d="M0 124 Q80 94 168 116 T320 104 L320 168 L0 168 Z"
+                                    fill="#0b1320"
+                                    fill-opacity=0.68
+                                  path d="M0 142 Q110 122 220 136 T320 128 L320 168 L0 168 Z"
+                                    fill="#070b12"
+                                    fill-opacity=0.86
+                                // Top pill badges (duration + HD)
+                                row width="100%" align-items="center" justify-content="space-between" z-index=1:
+                                  text msg.mediaDurationText font-size="max(11px, 0.6875rem)"
+                                    font-weight=700
+                                    padding="3px 8px"
+                                    border-radius=10
+                                    background-color="light-dark(#00000077, #00000088)"
+                                    color="light-dark(#ffffff, #f8fafc)"
+                                  text (status.playingVideoKey == msg.mediaObjectKey ? "In riproduzione" : "HD") font-size="max(11px, 0.6875rem)"
+                                    font-weight=700
+                                    padding="3px 8px"
+                                    border-radius=10
+                                    background-color=(status.playingVideoKey == msg.mediaObjectKey ? "light-dark(#0d9488cc, #14b8a6cc)" : "light-dark(#00000077, #00000088)")
+                                    color="light-dark(#ffffff, #f8fafc)"
+                                    testId=`video-status-${msg.id}`
+                                // Centered translucent play/pause button
+                                row width="100%" justify-content="center" align-items="center" z-index=1:
+                                  button press=doPlayVideo(msg.mediaObjectKey, msg.mediaSegments, msg.mediaDurationMs):
+                                    aria-label="Riproduci video"
+                                    testId=`video-play-${msg.id}`
+                                    width=52
+                                    height="52px"
+                                    border-radius=26
+                                    appearance="none"
+                                    display="flex"
+                                    align-items="center"
+                                    justify-content="center"
+                                    background-color="light-dark(#0f172ad4, #090e17cc)"
+                                    border="1.5px solid light-dark(#ffffff66, #cbd5e155)"
+                                    color="light-dark(#ffffff, #f8fafc)"
+                                    class=(still ? none : SpringIcon)
+                                    if status.playingVideoKey == msg.mediaObjectKey:
+                                      IconPause(size=22)
+                                    else:
+                                      IconPlay(size=22)
+                                // Interactive 3-segment visual video scrubber
+                                row width="100%" gap=5 align-items="center" z-index=1:
+                                  button press=doSeekVideo(msg.mediaObjectKey, 0)
+                                    aria-label="Inizio video"
+                                    testId=`video-seek0-${msg.id}`
+                                    flex=1
+                                    height="6px"
+                                    border-radius=3
+                                    appearance="none"
+                                    background-color=(status.playingVideoKey == msg.mediaObjectKey ? "light-dark(#14b8a6, #2dd4bf)" : "light-dark(#ffffff66, #cbd5e155)")
+                                  button press=doSeekVideo(msg.mediaObjectKey, 1)
+                                    aria-label="Metà video"
+                                    testId=`video-seek1-${msg.id}`
+                                    flex=1
+                                    height="6px"
+                                    border-radius=3
+                                    appearance="none"
+                                    background-color=(status.playingVideoKey == msg.mediaObjectKey && status.playingVideoSegment >= 1 ? "light-dark(#14b8a6, #2dd4bf)" : "light-dark(#ffffff66, #cbd5e155)")
+                                  button press=doSeekVideo(msg.mediaObjectKey, 2)
+                                    aria-label="Fine video"
+                                    testId=`video-seek2-${msg.id}`
+                                    flex=1
+                                    height="6px"
+                                    border-radius=3
+                                    appearance="none"
+                                    background-color=(status.playingVideoKey == msg.mediaObjectKey && status.playingVideoSegment >= 2 ? "light-dark(#14b8a6, #2dd4bf)" : "light-dark(#ffffff66, #cbd5e155)")
+
+                          // Rich Voice Note Row (Telegram / WhatsApp style with animated equalizer)
+                          if msg.kind == "voice_note":
+                            row align-items="center" gap=10 min-width=216 padding="2px 0":
+                              button press=doToggleVoice(msg.id):
+                                aria-label=(status.playingVoiceId == msg.id ? "Pausa vocale" : "Riproduci vocale")
+                                testId=`voice-play-${msg.id}`
+                                width=38
+                                height="38px"
+                                border-radius=19
+                                flex-shrink=0
+                                appearance="none"
+                                display="flex"
+                                align-items="center"
+                                justify-content="center"
+                                background-color="light-dark(#0f766e, #14b8a6)"
+                                color="light-dark(#ffffff, #042f2e)"
+                                class=(still ? none : SpringIcon)
+                                if status.playingVoiceId == msg.id:
+                                  IconPause(size=17)
+                                else:
+                                  IconPlay(size=17)
+                              // Animated audio equalizer bars
+                              row flex=1 height=26 align-items="center" gap=3:
+                                box width=3
+                                  height=10
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarA : none)
+                                box width=3
+                                  height=18
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarB : none)
+                                box width=3
+                                  height=24
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarC : none)
+                                box width=3
+                                  height=14
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarA : none)
+                                box width=3
+                                  height=22
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarB : none)
+                                box width=3
+                                  height=12
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarC : none)
+                                box width=3
+                                  height=20
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarA : none)
+                                box width=3
+                                  height=16
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarB : none)
+                                box width=3
+                                  height=10
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarC : none)
+                                box width=3
+                                  height=14
+                                  border-radius=2
+                                  background-color="light-dark(#0f766e, #5eead4)"
+                                  class=(!still && status.playingVoiceId == msg.id ? WaveBarA : none)
+                              text msg.mediaDurationText font-size="max(11px, 0.6875rem)"
+                                font-weight=600
+                                color="light-dark(#475569, #cbd5e1)"
+                                testId=`voice-dur-${msg.id}`
+
+                          // Text message body (or video caption)
+                          if msg.kind != "voice_note":
+                            text msg.body font-size="max(14px, 0.875rem)"
+                              line-height=1.42
+                              color=(msg.isMine ? "light-dark(#042f2e, #f0fdfa)" : "light-dark(#0f172a, #f1f5f9)")
+                              white-space="pre-wrap"
+                              testId=`msg-body-${msg.id}`
+
+                          // Timestamp + WhatsApp/Telegram delivery checkmarks
+                          row width="100%" justify-content="flex-end" align-items="center" gap=4:
+                            text msg.timeLabel font-size="max(10.5px, 0.65625rem)"
+                              color=(msg.isMine ? "light-dark(#0f766e, #99f6e4)" : "light-dark(#64748b, #94a3b8)")
+                            if msg.isMine:
+                              text msg.deliveryGlyph font-size="max(11px, 0.6875rem)"
+                                font-weight=700
+                                color=glyphColor(msg.deliveryCode)
+                                testId=`delivery-${msg.id}`
+
+                // Optional slide-up Attachment Picker (Video / Vocale)
+                if showAttachTray:
+                  row gap=8 padding="8px 14px 4px 14px" box-sizing="border-box" background-color="light-dark(#ffffff, #111824)" border-top="1px solid light-dark(#e2e8f0, #1f2b3d)" flex-shrink=0 class=(still ? none : DrawerEnter):
+                    button press=doAttachVideo:
+                      testId="btn-attach-video"
+                      min-height=36
+                      padding="0 14px"
+                      border-radius=18
+                      appearance="none"
+                      display="flex"
+                      align-items="center"
+                      gap=6
+                      background-color="light-dark(#e0f2fe, #172e4a)"
+                      color="light-dark(#0369a1, #7dd3fc)"
+                      font-size="max(13px, 0.8125rem)"
+                      font-weight=600
+                      IconVideo(size=16)
+                      text "Video"
+                    button press=doSendVoice:
+                      testId="btn-attach-voice"
+                      min-height=36
+                      padding="0 14px"
+                      border-radius=18
+                      appearance="none"
+                      display="flex"
+                      align-items="center"
+                      gap=6
+                      background-color="light-dark(#ccfbf1, #134e4a)"
+                      color="light-dark(#0f766e, #5eead4)"
+                      font-size="max(13px, 0.8125rem)"
+                      font-weight=600
+                      IconMic(size=16)
+                      text "Vocale"
+
+                // Sleek Pill Bottom Composer (WhatsApp / Signal / Telegram style)
+                row align-items="center" gap=8 padding="10px 12px" box-sizing="border-box" background-color="light-dark(#ffffff, #111824)" border-top="1px solid light-dark(#e2e8f0, #1f2b3d)" flex-shrink=0:
+                  button press=toggleAttachTray:
+                    aria-label="Allega media"
+                    testId="btn-toggle-attach"
+                    width=40
+                    height="40px"
+                    border-radius=20
+                    flex-shrink=0
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    background-color=(showAttachTray ? "light-dark(#0f766e, #14b8a6)" : "light-dark(#f1f5f9, #192333)")
+                    color=(showAttachTray ? "light-dark(#ffffff, #042f2e)" : "light-dark(#475569, #cbd5e1)")
+                    class=(still ? none : showAttachTray ? AttachOpen : AttachClosed)
+                    if showAttachTray:
+                      svg width=18 height=18 viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=2.2 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+                        path d="M18 6 6 18M6 6l12 12"
+                    else:
+                      IconPlus(size=20)
+                  input value=draft
+                    input=editDraft
+                    submit=doSendText
+                    placeholder="Messaggio"
+                    aria-label="Messaggio"
+                    height=40
+                    padding="0 16px"
+                    border-radius=20
+                    border="1px solid light-dark(#e2e8f0, #233044)"
+                    background-color="light-dark(#f8fafc, #172130)"
+                    color="light-dark(#0f172a, #f8fafc)"
+                    font-size="max(14px, 0.875rem)"
+                    flex=1
+                    min-width=0
+                    testId="composer-input"
+                  button press=doPrimaryComposerAction:
+                    disabled=pending(sendOut)
+                    aria-label=(hasDraft ? "Invia messaggio" : "Invia vocale")
+                    testId="btn-send"
+                    width=42
+                    height="42px"
+                    border-radius=21
+                    flex-shrink=0
+                    appearance="none"
+                    display="flex"
+                    align-items="center"
+                    justify-content="center"
+                    background-color="light-dark(#0f766e, #14b8a6)"
+                    color="light-dark(#ffffff, #042f2e)"
+                    class=(still ? none : SpringIcon)
+                    if hasDraft:
+                      IconSend(size=18)
+                    else:
+                      IconMic(size=19)
+
+            // -----------------------------------------------------------------
+            // CALLS STAGE (Ambient Dark Call UI + Concentric Animated Sonar)
+            // -----------------------------------------------------------------
+            elif activeTab == "calls":
+              column flex=1 min-height=0 width="100%":
+                if call.active:
+                  column flex=1 width="100%" align-items="center" justify-content="space-between" padding="32px 20px 28px 20px" box-sizing="border-box" background-color="light-dark(#0b1320, #090e17)":
+                    // Top E2EE Call Lock Pill
+                    row align-items="center" gap=6 padding="6px 14px" border-radius=18 background-color="light-dark(#134e4a99, #134e4a88)":
+                      box color="light-dark(#2dd4bf, #5eead4)" display="flex" align-items="center":
+                        IconLock(size=13)
+                      text `Crittografata · ${call.verificationCode}` font-size="max(12px, 0.75rem)"
+                        font-weight=600
+                        color="light-dark(#e6fffa, #ccfbf1)"
+                        testId="call-sframe-meta"
+
+                    // Centered Avatar with Dual Animated Sonar Rings
+                    column align-items="center" gap=18:
+                      box width=164 height=164 position="relative" display="flex" align-items="center" justify-content="center":
+                        box width=140
+                          height=140
+                          border-radius=70
+                          position="absolute"
+                          border="2px solid light-dark(#0d948866, #14b8a666)"
+                          class=(still ? none : SonarRingOuter)
+                        box width=116
+                          height=116
+                          border-radius=58
+                          position="absolute"
+                          border="2px solid light-dark(#14b8a688, #2dd4bf88)"
+                          class=(still ? none : SonarRingInner)
+                        box width=96 height=96 border-radius=48 background-color=call.avatarColor display="flex" align-items="center" justify-content="center" z-index=1:
+                          text call.threadInitials font-size="max(30px, 1.875rem)"
+                            font-weight=700
+                            color="light-dark(#ffffff, #f8fafc)"
+                      column align-items="center" gap=4:
+                        text call.threadTitle font-size="max(24px, 1.5rem)"
+                          font-weight=700
+                          color="light-dark(#ffffff, #f8fafc)"
+                          testId="call-active-title"
+                        text (call.withVideo ? "Videochiamata sicura" : "Chiamata vocale sicura") font-size="max(14px, 0.875rem)"
+                          color="light-dark(#cbd5e1, #94a3b8)"
+                        row gap=12 padding-top=4:
+                          text (call.muted ? "Microfono disattivato" : "Microfono attivo") font-size="max(12px, 0.75rem)"
+                            color="light-dark(#e2e8f0, #cbd5e1)"
+                            testId="call-mic-state"
+                          text "·" font-size="max(12px, 0.75rem)"
+                            color="light-dark(#64748b, #475569)"
+                          text (call.cameraOn ? "Videocamera attiva" : "Videocamera spenta") font-size="max(12px, 0.75rem)"
+                            color="light-dark(#e2e8f0, #cbd5e1)"
+                            testId="call-cam-state"
+
+                    // Bottom Floating Circular Control Dock
+                    row gap=16 align-items="center" justify-content="center" flex-wrap="wrap" padding="14px 20px" border-radius=32 background-color="light-dark(#1e293bdd, #152030dd)":
+                      column align-items="center" gap=5:
+                        button press=doToggleMute:
+                          aria-label=(call.muted ? "Riattiva microfono" : "Silenzia")
+                          testId="call-btn-mute"
+                          width=54
+                          height="54px"
+                          border-radius=27
+                          appearance="none"
+                          display="flex"
+                          align-items="center"
+                          justify-content="center"
+                          background-color=(call.muted ? "light-dark(#ffffff, #f8fafc)" : "light-dark(#334155, #243247)")
+                          color=(call.muted ? "light-dark(#0f172a, #020617)" : "light-dark(#ffffff, #f8fafc)")
+                          class=(still ? none : SpringIcon)
+                          IconMic(size=22)
+                        text (call.muted ? "Attiva" : "Muto") font-size="max(11px, 0.6875rem)"
+                          color="light-dark(#e2e8f0, #cbd5e1)"
+                      column align-items="center" gap=5:
+                        button press=doToggleCamera:
+                          aria-label=(call.cameraOn ? "Spegni video" : "Attiva video")
+                          testId="call-btn-cam"
+                          width=54
+                          height="54px"
+                          border-radius=27
+                          appearance="none"
+                          display="flex"
+                          align-items="center"
+                          justify-content="center"
+                          background-color=(call.cameraOn ? "light-dark(#334155, #243247)" : "light-dark(#ffffff, #f8fafc)")
+                          color=(call.cameraOn ? "light-dark(#ffffff, #f8fafc)" : "light-dark(#0f172a, #020617)")
+                          class=(still ? none : SpringIcon)
+                          IconVideo(size=22)
+                        text "Video" font-size="max(11px, 0.6875rem)"
+                          color="light-dark(#e2e8f0, #cbd5e1)"
+                      column align-items="center" gap=5:
+                        button press=doRotateCallCode:
+                          aria-label="Aggiorna codice sicurezza"
+                          testId="call-btn-ratchet"
+                          width=54
+                          height="54px"
+                          border-radius=27
+                          appearance="none"
+                          display="flex"
+                          align-items="center"
+                          justify-content="center"
+                          background-color="light-dark(#0f766e, #134e4a)"
+                          color="light-dark(#2dd4bf, #5eead4)"
+                          class=(still ? none : SpringIcon)
+                          IconShield(size=22)
+                        text "Verifica" font-size="max(11px, 0.6875rem)"
+                          color="light-dark(#e2e8f0, #cbd5e1)"
+                      column align-items="center" gap=5:
+                        button press=doEndCall:
+                          aria-label="Termina chiamata"
+                          testId="call-btn-end"
+                          width=54
+                          height="54px"
+                          border-radius=27
+                          appearance="none"
+                          display="flex"
+                          align-items="center"
+                          justify-content="center"
+                          background-color="light-dark(#dc2626, #ef4444)"
+                          color="light-dark(#ffffff, #f8fafc)"
+                          class=(still ? none : SpringIcon)
+                          IconHangup(size=22)
+                        text "Termina" font-size="max(11px, 0.6875rem)"
+                          color="light-dark(#fecaca, #fca5a5)"
+                else:
+                  scroll flex=1 min-height=0 width="100%":
+                    column width="100%" max-width=580 margin-left="auto" margin-right="auto" padding="28px 18px" box-sizing="border-box" gap=16:
+                      column align-items="center" gap=12 padding="28px 20px" box-sizing="border-box" border-radius=20 background-color="light-dark(#ffffff, #141d2b)" border="1px solid light-dark(#e2e8f0, #1f2b3d)":
+                        box width=68 height=68 border-radius=34 background-color="light-dark(#ccfbf1, #134e4a)" color="light-dark(#0f766e, #2dd4bf)" display="flex" align-items="center" justify-content="center" class=(still ? none : PulseHalo):
+                          IconVideo(size=30)
+                        text "Chiamate sicure" font-size="max(20px, 1.25rem)"
+                          font-weight=700
+                          color="light-dark(#0f172a, #f8fafc)"
+                          testId="calls-idle-title"
+                        text "Audio e video ad alta definizione protetti end-to-end per te, amici e famiglia." font-size="max(13px, 0.8125rem)"
+                          color="light-dark(#64748b, #94a3b8)"
+                          text-align="center"
+                        row width="100%" gap=10 flex-wrap="wrap" padding-top=6:
+                          button press=doStartAudioCall:
+                            testId="calls-start-audio"
+                            flex=1
+                            min-width="10rem"
+                            min-height=42
+                            border-radius=12
+                            appearance="none"
+                            display="flex"
+                            align-items="center"
+                            justify-content="center"
+                            gap=8
+                            background-color="light-dark(#0f766e, #14b8a6)"
+                            color="light-dark(#ffffff, #042f2e)"
+                            font-size="max(13px, 0.8125rem)"
+                            font-weight=600
+                            IconPhone(size=17)
+                            text `Chiama ${currentThread.title}`
+                          button press=doStartVideoCall:
+                            testId="calls-start-video"
+                            flex=1
+                            min-width="10rem"
+                            min-height=42
+                            border-radius=12
+                            appearance="none"
+                            display="flex"
+                            align-items="center"
+                            justify-content="center"
+                            gap=8
+                            background-color="light-dark(#1d4ed8, #3b82f6)"
+                            color="light-dark(#ffffff, #f8fafc)"
+                            font-size="max(13px, 0.8125rem)"
+                            font-weight=600
+                            IconVideo(size=18)
+                            text `Video ${currentThread.title}`
+                      if call.callLogSummary != "":
+                        row align-items="center" gap=10 padding="14px 16px" box-sizing="border-box" border-radius=14 background-color="light-dark(#ffffff, #141d2b)" border="1px solid light-dark(#e2e8f0, #1f2b3d)":
+                          box color="light-dark(#64748b, #94a3b8)" display="flex" align-items="center":
+                            IconPhone(size=16)
+                          text call.callLogSummary font-size="max(13px, 0.8125rem)"
+                            color="light-dark(#475569, #cbd5e1)"
+                            testId="call-log-summary"
+
+            // -----------------------------------------------------------------
+            // SETTINGS VIEW (Signal / Telegram Clean Grouped List)
+            // -----------------------------------------------------------------
+            else:
+              scroll flex=1 min-height=0 width="100%":
+                column width="100%" max-width=640 margin-left="auto" margin-right="auto" padding="20px 16px 28px 16px" box-sizing="border-box" gap=14:
+                  // Profile Hero Header
+                  row align-items="center" gap=14 padding="16px" box-sizing="border-box" border-radius=18 background-color="light-dark(#ffffff, #141d2b)" border="1px solid light-dark(#e2e8f0, #1f2b3d)":
+                    box width=56 height=56 border-radius=28 background-color="light-dark(#0f766e, #14b8a6)" display="flex" align-items="center" justify-content="center":
+                      text settings.displayName.slice(0, 2).toUpperCase() font-size="max(20px, 1.25rem)"
+                        font-weight=700
+                        color="light-dark(#ffffff, #042f2e)"
+                    column flex=1 min-width=0 gap=2:
+                      text settings.displayName font-size="max(18px, 1.125rem)"
+                        font-weight=700
+                        color="light-dark(#0f172a, #f8fafc)"
+                        testId="settings-identity"
+                      text (settings.signedIn ? `@${settings.authUsername} · ${settings.connectionLabel}` : `${settings.connectionLabel} · Profilo dispositivo`) font-size="max(13px, 0.8125rem)"
+                        color="light-dark(#64748b, #94a3b8)"
+                        testId="socket-badge"
+                    if settings.supporterBadge:
+                      text "Supporter" font-size="max(11px, 0.6875rem)"
+                        font-weight=700
+                        padding="4px 10px"
+                        border-radius=12
+                        background-color="light-dark(#fce7f3, #500724)"
+                        color="light-dark(#be185d, #f9a8d4)"
+                        testId="support-badge"
+
+                  // Account & Sign-in Group
+                  column gap=10 padding="16px" box-sizing="border-box" border-radius=18 background-color="light-dark(#ffffff, #141d2b)" border="1px solid light-dark(#e2e8f0, #1f2b3d)":
+                    text "Account" font-size="max(15px, 0.9375rem)"
+                      font-weight=700
+                      color="light-dark(#0f172a, #f8fafc)"
+                    if settings.signedIn:
+                      row align-items="center" gap=10:
+                        text `Connesso come @${settings.authUsername}` font-size="max(13px, 0.8125rem)"
+                          font-weight=600
+                          color="light-dark(#0f766e, #2dd4bf)"
+                          flex=1
+                          testId="settings-signed-in"
+                        button "Esci" press=doSignOut
+                          testId="btn-sign-out"
+                          min-height=34
+                          padding="0 14px"
+                          border-radius=10
+                          appearance="none"
+                          display="flex"
+                          align-items="center"
+                          justify-content="center"
+                          background-color="light-dark(#fee2e2, #450a0a)"
+                          color="light-dark(#b91c1c, #fca5a5)"
+                          font-size="max(12px, 0.75rem)"
+                          font-weight=600
+                    else:
+                      column gap=8:
+                        row gap=8 flex-wrap="wrap":
+                          input value=authUsername
+                            input=editAuthUser
+                            placeholder="Nome utente"
+                            aria-label="Nome utente"
+                            height=38
+                            padding="0 12px"
+                            border-radius=10
+                            border="1px solid light-dark(#cbd5e1, #26354a)"
+                            background-color="light-dark(#f8fafc, #0f172a)"
+                            color="light-dark(#0f172a, #f8fafc)"
+                            flex=1
+                            min-width="10rem"
+                            testId="auth-username"
+                          input value=authDisplayName
+                            input=editAuthDisplay
+                            placeholder="Nome visualizzato"
+                            aria-label="Nome visualizzato"
+                            height=38
+                            padding="0 12px"
+                            border-radius=10
+                            border="1px solid light-dark(#cbd5e1, #26354a)"
+                            background-color="light-dark(#f8fafc, #0f172a)"
+                            color="light-dark(#0f172a, #f8fafc)"
+                            flex=1
+                            min-width="10rem"
+                            testId="auth-display-name"
+                        row gap=8 flex-wrap="wrap":
+                          input type="password"
+                            value=authPassword
+                            input=editAuthPass
+                            placeholder="Password"
+                            aria-label="Password"
+                            height=38
+                            padding="0 12px"
+                            border-radius=10
+                            border="1px solid light-dark(#cbd5e1, #26354a)"
+                            background-color="light-dark(#f8fafc, #0f172a)"
+                            color="light-dark(#0f172a, #f8fafc)"
+                            flex=1
+                            min-width="10rem"
+                            testId="auth-password"
+                          input value=authInviteCode
+                            input=editAuthInvite
+                            placeholder="Codice invito"
+                            aria-label="Codice invito"
+                            height=38
+                            padding="0 12px"
+                            border-radius=10
+                            border="1px solid light-dark(#cbd5e1, #26354a)"
+                            background-color="light-dark(#f8fafc, #0f172a)"
+                            color="light-dark(#0f172a, #f8fafc)"
+                            flex=1
+                            min-width="10rem"
+                            testId="auth-invite"
+                        row gap=8 flex-wrap="wrap":
+                          button "Crea account" press=doRegister
+                            disabled=pending(authOut)
+                            testId="btn-register"
+                            flex=1
+                            min-width="10rem"
+                            min-height=38
+                            border-radius=10
+                            appearance="none"
+                            display="flex"
+                            align-items="center"
+                            justify-content="center"
+                            background-color="light-dark(#0f766e, #14b8a6)"
+                            color="light-dark(#ffffff, #042f2e)"
+                            font-size="max(13px, 0.8125rem)"
+                            font-weight=600
+                          button "Accedi" press=doSignIn
+                            disabled=pending(authOut)
+                            testId="btn-login"
+                            flex=1
+                            min-width="10rem"
+                            min-height=38
+                            border-radius=10
+                            appearance="none"
+                            display="flex"
+                            align-items="center"
+                            justify-content="center"
+                            background-color="light-dark(#e2e8f0, #1f2b3d)"
+                            color="light-dark(#0f172a, #f8fafc)"
+                            font-size="max(13px, 0.8125rem)"
+                            font-weight=600
+                        details open=showServerDrawer toggle=onToggleServerDrawer:
+                          summary "Server personalizzato" testId="summary-server-drawer"
+                          row gap=8 padding-top=8 flex-wrap="wrap":
+                            input value=serverInput
+                              input=editServer
+                              placeholder="https://chat.example.com"
+                              aria-label="Indirizzo server"
+                              height=36
+                              padding="0 12px"
+                              border-radius=10
+                              border="1px solid light-dark(#cbd5e1, #26354a)"
+                              background-color="light-dark(#f8fafc, #0f172a)"
+                              color="light-dark(#0f172a, #f8fafc)"
+                              flex=1
+                              min-width="11rem"
+                              testId="settings-server-input"
+                            button "Salva" press=doSaveServer
+                              testId="settings-save-server"
+                              min-height=36
+                              padding="0 14px"
+                              border-radius=10
+                              appearance="none"
+                              display="flex"
+                              align-items="center"
+                              justify-content="center"
+                              background-color="light-dark(#e2e8f0, #243247)"
+                              color="light-dark(#0f172a, #f8fafc)"
+                              font-size="max(12px, 0.75rem)"
+                              font-weight=600
+
+                  // Privacy & Security Group
+                  column gap=8 padding="16px" box-sizing="border-box" border-radius=18 background-color="light-dark(#ffffff, #141d2b)" border="1px solid light-dark(#e2e8f0, #1f2b3d)":
+                    row align-items="center" gap=8:
+                      box color="light-dark(#0f766e, #2dd4bf)" display="flex" align-items="center":
+                        IconShield(size=18)
+                      text "Privacy e sicurezza" font-size="max(15px, 0.9375rem)"
+                        font-weight=700
+                        color="light-dark(#0f172a, #f8fafc)"
+                    text settings.privacyNote font-size="max(13px, 0.8125rem)"
+                      color="light-dark(#475569, #94a3b8)"
+                    text settings.storageNote font-size="max(12px, 0.75rem)"
+                      color="light-dark(#64748b, #94a3b8)"
+                      testId="settings-vault"
+                    details open=showSafetyDrawer toggle=onToggleSafetyDrawer:
+                      summary "Mostra codice di sicurezza" testId="summary-safety-drawer"
+                      text settings.safetyNumber font-size="max(12px, 0.75rem)"
+                        font-family="monospace"
+                        color="light-dark(#0f766e, #5eead4)"
+                        padding-top=8
+                        testId="settings-safety"
+
+                  // Plan Group
+                  column gap=4 padding="16px" box-sizing="border-box" border-radius=18 background-color="light-dark(#ffffff, #141d2b)" border="1px solid light-dark(#e2e8f0, #1f2b3d)":
+                    text "Piano attivo" font-size="max(15px, 0.9375rem)"
+                      font-weight=700
+                      color="light-dark(#0f172a, #f8fafc)"
+                    text `${settings.tierLabel} · ${settings.planNote}` font-size="max(13px, 0.8125rem)"
+                      font-weight=600
+                      color="light-dark(#0f766e, #2dd4bf)"
+                      testId="settings-tier"
+
+                  // Unobtrusive Support Card (Feature-Flagged: ENABLE_EXTERNAL_DONATIONS)
+                  if settings.enableExternalDonations:
+                    column gap=10 padding="16px" box-sizing="border-box" border-radius=18 background-color="light-dark(#f8fafc, #162133)" border="1px solid light-dark(#cbd5e1, #26354a)" testId="support-card":
+                      row align-items="center" gap=8:
+                        box color="light-dark(#e11d48, #fb7185)" display="flex" align-items="center":
+                          IconHeart(size=18)
+                        text "Sostieni il progetto" font-size="max(15px, 0.9375rem)"
+                          font-weight=700
+                          color="light-dark(#0f172a, #f8fafc)"
+                          flex=1
+                          testId="support-card-title"
+                      text "Telepathy è gratuito e senza pubblicità. Se ti piace, puoi contribuire allo sviluppo indipendente del progetto." font-size="max(13px, 0.8125rem)"
+                        color="light-dark(#475569, #cbd5e1)"
+                      link "Sostieni su GitHub Sponsors" href="https://github.com/sponsors/palexis246"
+                        testId="support-external-link"
+                  else:
+                    column gap=4 padding="14px 16px" box-sizing="border-box" border-radius=16 background-color="light-dark(#f1f5f9, #141d2b)" testId="support-store-hidden":
+                      text `Telepathy per ${settings.platformLabel} · Gratuito e senza pubblicità.` font-size="max(12px, 0.75rem)"
+                        color="light-dark(#64748b, #94a3b8)"
+                        testId="support-disabled-note"
+
+                  // Collapsible Connection & Sync Preferences (tucked cleanly out of sight)
+                  details open=showSyncDrawer toggle=onToggleSyncDrawer:
+                    summary "Sincronizzazione e rete" testId="summary-sync-drawer"
+                    row gap=8 padding-top=10 flex-wrap="wrap":
+                      button (status.offlineMode ? "Torna online" : "Modalità offline") press=doToggleOffline
+                        testId="toggle-offline"
+                        min-height=34
+                        padding="0 12px"
+                        border-radius=10
+                        appearance="none"
+                        display="flex"
+                        align-items="center"
+                        justify-content="center"
+                        background-color="light-dark(#e2e8f0, #1f2b3d)"
+                        color="light-dark(#0f172a, #e2e8f0)"
+                        font-size="max(12px, 0.75rem)"
+                        font-weight=600
+                      button "Sincronizza ora" press=doSync
+                        testId="sync-now"
+                        min-height=34
+                        padding="0 12px"
+                        border-radius=10
+                        appearance="none"
+                        display="flex"
+                        align-items="center"
+                        justify-content="center"
+                        background-color="light-dark(#0f766e, #14b8a6)"
+                        color="light-dark(#ffffff, #042f2e)"
+                        font-size="max(12px, 0.75rem)"
+                        font-weight=600
+                      button (settings.enableExternalDonations ? "Nascondi donazioni (Store)" : "Mostra donazioni") press=doToggleDonationsPreview
+                        testId="toggle-donations-flag"
+                        min-height=34
+                        padding="0 12px"
+                        border-radius=10
+                        appearance="none"
+                        display="flex"
+                        align-items="center"
+                        justify-content="center"
+                        background-color="light-dark(#e2e8f0, #1f2b3d)"
+                        color="light-dark(#475569, #cbd5e1)"
+                        font-size="max(12px, 0.75rem)"
+                        font-weight=600
+
+            // Mobile Bottom Tab Bar when on Calls or Settings (hidden inside active thread)
+            if !isDesktop && activeTab != "chats":
+              row role="tablist" height=58 padding="6px 8px" box-sizing="border-box" gap=4 border-top="1px solid light-dark(#e2e8f0, #1f2b3d)" background-color="light-dark(#ffffff, #111824)" flex-shrink=0:
+                button role="tab":
+                  aria-selected=false
+                  press=openTab("chats")
+                  testId="mobile-tab-chats"
+                  flex=1
+                  min-height=44
+                  border-radius=12
+                  appearance="none"
+                  display="flex"
+                  flex-direction="column"
+                  align-items="center"
+                  justify-content="center"
+                  gap=2
+                  background-color="transparent"
+                  color="light-dark(#64748b, #94a3b8)"
+                  IconChat(size=19)
+                  text "Chat" font-size="max(11px, 0.6875rem)" font-weight=600
+                button role="tab":
+                  aria-selected=(activeTab == "calls")
+                  press=openTab("calls")
+                  testId="mobile-tab-calls"
+                  flex=1
+                  min-height=44
+                  border-radius=12
+                  appearance="none"
+                  display="flex"
+                  flex-direction="column"
+                  align-items="center"
+                  justify-content="center"
+                  gap=2
+                  background-color=(activeTab == "calls" ? "light-dark(#e6f4f1, #152b30)" : "transparent")
+                  color=(activeTab == "calls" ? "light-dark(#0f766e, #2dd4bf)" : "light-dark(#64748b, #94a3b8)")
+                  IconPhone(size=19)
+                  text "Chiamate" font-size="max(11px, 0.6875rem)" font-weight=600
+                button role="tab":
+                  aria-selected=(activeTab == "settings")
+                  press=openTab("settings")
+                  testId="mobile-tab-settings"
+                  flex=1
+                  min-height=44
+                  border-radius=12
+                  appearance="none"
+                  display="flex"
+                  flex-direction="column"
+                  align-items="center"
+                  justify-content="center"
+                  gap=2
+                  background-color=(activeTab == "settings" ? "light-dark(#e6f4f1, #152b30)" : "transparent")
+                  color=(activeTab == "settings" ? "light-dark(#0f766e, #2dd4bf)" : "light-dark(#64748b, #94a3b8)")
+                  IconSettings(size=19)
+                  text "Impostazioni" font-size="max(11px, 0.6875rem)" font-weight=600
+
+component IconChat:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=1.9 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5Z"
+
+component IconPhone:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=1.9 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92Z"
+
+component IconVideo:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=1.9 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      path d="m22 8-6 4 6 4V8Z"
+      rect x=2 y=6 width=14 height=12 rx=2.5
+
+component IconSettings:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=1.9 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      circle cx=12 cy=12 r=3
+      path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
+
+component IconLock:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=2 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      rect x=4 y=11 width=16 height=10 rx=2.5
+      path d="M8 11V7a4 4 0 0 1 8 0v4"
+
+component IconShield:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=1.9 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"
+      path d="m9 12 2 2 4-4"
+
+component IconSearch:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=2 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      circle cx=11 cy=11 r=7
+      path d="m20 20-4.35-4.35"
+
+component IconBack:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=2.2 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      path d="m15 18-6-6 6-6"
+
+component IconPlus:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=2.2 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      path d="M12 5v14M5 12h14"
+
+component IconSend:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="currentColor" aria-hidden=true:
+      path d="M3.4 20.4 20.85 12.92a1 1 0 0 0 0-1.84L3.4 3.6a.99.99 0 0 0-1.39.91L2 9.12c0 .5.37.93.87.99L17 12 2.87 13.88c-.5.07-.87.5-.87 1l.01 4.61c0 .71.73 1.2 1.39.91Z"
+
+component IconMic:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=2 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      rect x=9 y=2 width=6 height=12 rx=3
+      path d="M5 10a7 7 0 0 0 14 0"
+      path d="M12 19v3"
+
+component IconPlay:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="currentColor" aria-hidden=true:
+      path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.8-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14Z"
+
+component IconPause:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="currentColor" aria-hidden=true:
+      rect x=6 y=4 width=4 height=16 rx=1.2
+      rect x=14 y=4 width=4 height=16 rx=1.2
+
+component IconHeart:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=2 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78Z"
+
+component IconHangup:
+  props:
+    size: number
+  view:
+    svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=2.1 stroke-linecap="round" stroke-linejoin="round" aria-hidden=true:
+      path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"
+      path d="m2 2 20 20"

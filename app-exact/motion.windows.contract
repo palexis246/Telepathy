@@ -1,0 +1,76 @@
+// Windows motion profile (avoids press-scale and transformed text fields).
+
+keyframes msgPop:
+  from opacity=0 translate="0px 10px" scale=0.98
+  to opacity=1 translate="0px 0px" scale=1
+
+keyframes fadeSlide:
+  from opacity=0
+  to opacity=1
+
+keyframes sonarOuter:
+  from opacity=0.42 scale=0.92
+  to opacity=0 scale=1.55
+
+keyframes sonarInner:
+  from opacity=0.52 scale=0.95
+  to opacity=0 scale=1.32
+
+keyframes waveA:
+  from scale="1 0.45"
+  50% scale="1 1.15"
+  to scale="1 0.45"
+
+keyframes waveB:
+  from scale="1 1.08"
+  50% scale="1 0.4"
+  to scale="1 1.08"
+
+keyframes waveC:
+  from scale="1 0.6"
+  50% scale="1 1.18"
+  to scale="1 0.55"
+
+keyframes pulseSoft:
+  from opacity=0.65 scale=0.97
+  50% opacity=1 scale=1.03
+  to opacity=0.65 scale=0.97
+
+style SpringIcon:
+  transition="background-color 150ms ease, opacity 120ms ease"
+
+style SpringRow:
+  transition="background-color 140ms ease"
+
+style SpringTab:
+  transition="background-color 160ms ease"
+
+style AttachClosed:
+  transition="background-color 150ms ease"
+
+style AttachOpen:
+  transition="background-color 150ms ease"
+
+style MsgEnter:
+  animation="msgPop 220ms ease-out both"
+
+style DrawerEnter:
+  animation="fadeSlide 180ms ease-out both"
+
+style SonarRingOuter:
+  animation="sonarOuter 2.2s ease-out infinite"
+
+style SonarRingInner:
+  animation="sonarInner 2.2s ease-out 0.6s infinite"
+
+style PulseHalo:
+  animation="pulseSoft 3s ease-in-out infinite"
+
+style WaveBarA:
+  animation="waveA 620ms ease-in-out infinite"
+
+style WaveBarB:
+  animation="waveB 540ms ease-in-out infinite"
+
+style WaveBarC:
+  animation="waveC 700ms ease-in-out infinite"

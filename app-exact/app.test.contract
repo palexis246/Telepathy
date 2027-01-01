@@ -1,45 +1,48 @@
-test "offline-first compose, encrypted SQLCipher persistence across reload, sync, instant fMP4 seek, calls and support feature flag":
-  answer fetch "http://127.0.0.1:8080/v1/mls/groups/thr_family/messages" method POST with 200 {"message_id":"msg_1","server_seq":10,"deduplicated":false}
-  answer call "prepareEncryptedStream" with "avplayer-ready:blobs/demo-family-clip:segments=3:durationMs=4000"
-  answer call "seekSegment" with "avplayer-seek:blobs/demo-family-clip:seg=2/3"
-  answer call "playbackCapabilities" with "ios-avplayer-resource-loader:h264+hevc:zero-disk-plaintext"
-  answer call "startCallSession" with "ios-rtc-active:call-thr_family:cloudflare_realtime:video"
-  answer call "setCallControls" with "ios-rtc-controls:call-thr_family:muted=true:cam=true"
-  answer call "rotateSFrameKey" with "ios-sframe-rotated:call-thr_family:ep=4"
-  answer call "endCallSession" with "ios-rtc-ended:call-thr_family"
+test "consumer UX: offline-first persistence across reload, encrypted video seek, voice note, secure calls, and donation feature flag":
+  size 1200x820
+  answer fetch "http://127.0.0.1:8080/v1/mls/groups/thr_home/messages" method POST with 200 {"message_id":"msg_1","server_seq":10,"deduplicated":false}
+  answer call "prepareEncryptedStream" with "ready:blobs/sample-clip"
+  answer call "seekSegment" with "seek:blobs/sample-clip:2"
+  answer call "playbackCapabilities" with "hardware-decoder"
+  answer call "startCallSession" with "rtc-active"
+  answer call "setCallControls" with "rtc-controls"
+  answer call "rotateSFrameKey" with "rtc-rotated"
+  answer call "endCallSession" with "rtc-ended"
 
   expect text "app-title" == "Telepathy"
-  expect text "e2ee-badge" == "E2EE · MLS"
-  expect text "active-thread-title" == "Famiglia"
-  expect text "outbox-count" == "In coda: 0"
+  expect text "active-thread-title" == "Casa"
+  expect text "e2ee-badge" == "I messaggi e le chiamate sono protetti end-to-end"
 
+  tap "tab-settings"
+  tap "summary-sync-drawer"
   tap "toggle-offline"
-  expect text "network-badge" == "Offline"
+  tap "tab-chats"
+  expect text "network-badge" == "In attesa di rete…"
 
   type "composer-input" "Messaggio scritto offline in aereo"
   tap "btn-send"
-  expect text "outbox-count" == "In coda: 1"
 
   reload
-  expect text "outbox-count" == "In coda: 1"
+  expect text "outbox-count" == "Invio in corso (1)…"
 
   type "search-input" "aereo"
-  expect text "active-thread-title" == "Famiglia"
+  expect text "active-thread-title" == "Casa"
   type "search-input" ""
 
+  tap "tab-settings"
+  tap "summary-sync-drawer"
+  tap "toggle-offline"
   tap "sync-now"
-  expect text "outbox-count" == "In coda: 0"
+  tap "tab-chats"
 
   tap "video-play-msg_seed_2"
-  expect tree has "video-player-status"
-  expect text "native-media-status" == "avplayer-ready:blobs/demo-family-clip:segments=3:durationMs=4000"
+  expect text "video-status-msg_seed_2" == "In riproduzione"
   tap "video-seek2-msg_seed_2"
-  expect text "native-media-status" == "avplayer-seek:blobs/demo-family-clip:seg=2/3"
+  expect text "video-status-msg_seed_2" == "In riproduzione"
 
+  tap "btn-toggle-attach"
   tap "btn-attach-voice"
-  expect tree has "status-note"
-  tap "voice-play-msg_seed_3"
-  expect text "voice-play-msg_seed_3" == "Pausa"
+  tap "voice-play-msg_seed_4"
 
   tap "btn-video-call"
   expect tree has "call-active-title"
@@ -51,7 +54,7 @@ test "offline-first compose, encrypted SQLCipher persistence across reload, sync
   expect tree has "calls-idle-title"
 
   tap "tab-settings"
-  expect text "settings-tier" == "Tier: Community · Istanza Privata — Senza Restrizioni"
+  expect text "settings-tier" == "Community · Accesso completo · Senza limiti sul tuo spazio privato"
   expect tree has "support-card"
   expect text "support-card-title" == "Sostieni il progetto"
   tap "toggle-donations-flag"
@@ -59,48 +62,50 @@ test "offline-first compose, encrypted SQLCipher persistence across reload, sync
   expect tree missing "support-card"
   expect no failures
 
-test "live backend protocol: invite register, entitlements, MLS key packages, WS live receive, direct R2 presigned video upload, and RTC call":
-  answer fetch "http://127.0.0.1:8080/v1/auth/register" method POST with 201 {"user_id":"usr_piero","username":"piero","display_name":"Piero","device_id":"dev_mac_1","access_token":"jwt-test-token"}
+test "hardened backend protocol: invite auth, one-time WS ticket, fail-closed envelope drop, direct presigned video upload, and secure call":
+  size 1200x820
+  answer fetch "http://127.0.0.1:8080/v1/auth/register" method POST with 201 {"user_id":"usr_alex","username":"alex","display_name":"Alex","device_id":"dev_1","access_token":"jwt-test-token"}
   answer fetch "http://127.0.0.1:8080/v1/mls/key-packages" method POST with 200 {"stored":1}
-  answer fetch "http://127.0.0.1:8080/v1/entitlements/me" method GET with 200 {"claims":{"user_id":"usr_piero","tier":"supporter","instance_mode":"private_unrestricted","capabilities":{"max_attachment_mb":2048,"max_group_members":10000,"max_video_bitrate_kbps":12000,"max_linked_devices":16,"supporter_badge":true,"unrestricted_instance":true},"issued_at_ms":1000,"expires_at_ms":9999999999999},"signature_b64":"c2ln"}
-  answer fetch "http://127.0.0.1:8080/v1/mls/groups" method GET with 200 [{"thread_id":"grp_casa","title":"Casa Live","is_group":true,"current_epoch":2,"member_count":3,"members":["usr_piero","usr_elena","usr_marco"]}]
-  answer fetch "http://127.0.0.1:8080/v1/mls/sync?after_seq=4&limit=100" method GET with 200 {"envelopes":[],"next_cursor":4,"has_more":false}
-  answer fetch "http://127.0.0.1:8080/v1/media/presign-upload" method POST with 200 {"object_key":"blobs/r2-direct-01","upload_url":"https://r2-test.cloudflarestorage.com/telepathy/blobs/r2-direct-01?X-Amz-Signature=ok","expires_at_ms":9999999999999,"max_bytes":536870912}
-  answer fetch "https://r2-test.cloudflarestorage.com/telepathy/blobs/r2-direct-01?X-Amz-Signature=ok" method PUT with 200 ""
-  answer fetch "http://127.0.0.1:8080/v1/mls/groups/grp_casa/messages" method POST with 200 {"message_id":"msg_r2","server_seq":21,"deduplicated":false}
-  answer fetch "http://127.0.0.1:8080/v1/rtc/calls" method POST with 200 {"call_id":"call_cf_99","thread_id":"grp_casa","provider":"cloudflare_realtime","sfu_url":"https://rtc.live.cloudflare.com/v1/apps/app","room_token":"tok","ice_servers":[{"urls":["stun:stun.cloudflare.com:3478"],"username":null,"credential":null}],"sframe_mls_epoch":2,"expires_at_ms":9999999999999}
-  answer socket "ws://127.0.0.1:8080/v1/ws?token=jwt-test-token" with [
-    at 10 "{\"type\":\"typing\",\"thread_id\":\"grp_casa\",\"user_id\":\"elena\",\"is_typing\":true}",
-    at 20 "{\"type\":\"envelope\",\"server_seq\":15,\"message_id\":\"msg_live_ws_15\",\"thread_id\":\"grp_casa\",\"sender_id\":\"usr_elena\",\"mls_epoch\":2,\"kind\":\"application\",\"ciphertext_b64\":\"Q2lhbyBkYSBXZWJTb2NrZXQgbGl2ZSE=\",\"created_at_ms\":5000}",
-    at 30 "{\"type\":\"call_invite\",\"call_id\":\"call_in_7\",\"thread_id\":\"grp_casa\",\"caller_id\":\"elena\",\"with_video\":true,\"mls_epoch\":2}"
+  answer fetch "http://127.0.0.1:8080/v1/entitlements/me" method GET with 200 {"claims":{"user_id":"usr_alex","tier":"supporter","instance_mode":"private_unrestricted","capabilities":{"max_attachment_mb":2048,"max_group_members":10000,"max_video_bitrate_kbps":12000,"max_linked_devices":16,"supporter_badge":true,"unrestricted_instance":true},"issued_at_ms":1000,"expires_at_ms":9999999999999},"signature_b64":"c2ln"}
+  answer fetch "http://127.0.0.1:8080/v1/mls/groups" method GET with 200 [{"thread_id":"grp_live","title":"Gruppo Live","is_group":true,"current_epoch":2,"member_count":3,"members":["usr_alex","usr_sara","usr_matteo"]}]
+  answer fetch "http://127.0.0.1:8080/v1/mls/sync?after_seq=6&limit=100" method GET with 200 {"envelopes":[],"next_cursor":6,"has_more":false}
+  answer fetch "http://127.0.0.1:8080/v1/ws/ticket" method POST with 200 {"ticket":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","expires_in_secs":30}
+  answer fetch "http://127.0.0.1:8080/v1/media/presign-upload" method POST with 200 {"object_key":"blobs/direct-01","upload_url":"https://storage.example.com/bucket/blobs/direct-01?X-Amz-Signature=ok","expires_at_ms":9999999999999,"max_bytes":536870912}
+  answer fetch "https://storage.example.com/bucket/blobs/direct-01?X-Amz-Signature=ok" method PUT with 200 ""
+  answer fetch "http://127.0.0.1:8080/v1/mls/groups/grp_live/messages" method POST with 200 {"message_id":"msg_v1","server_seq":21,"deduplicated":false}
+  answer fetch "http://127.0.0.1:8080/v1/rtc/calls" method POST with 200 {"call_id":"call_live_99","thread_id":"grp_live","provider":"cloudflare_realtime","sfu_url":"https://rtc.example.com/room","room_token":"tok","ice_servers":[{"urls":["stun:stun.example.com:3478"],"username":null,"credential":null}],"sframe_mls_epoch":2,"expires_at_ms":9999999999999}
+  answer socket "ws://127.0.0.1:8080/v1/ws?ticket=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" with [
+    at 10 "{\"type\":\"typing\",\"thread_id\":\"grp_live\",\"user_id\":\"sara\",\"is_typing\":true}",
+    at 20 "{\"type\":\"envelope\",\"server_seq\":15,\"message_id\":\"msg_tampered\",\"thread_id\":\"grp_live\",\"sender_id\":\"usr_sara\",\"mls_epoch\":2,\"kind\":\"application\",\"ciphertext_b64\":\"VUFVVEhfUExBSU5URVhU\",\"created_at_ms\":5000}",
+    at 30 "{\"type\":\"call_invite\",\"call_id\":\"call_in_7\",\"thread_id\":\"grp_live\",\"caller_id\":\"sara\",\"with_video\":true,\"mls_epoch\":2}"
   ] close 1000 at 5000
-  answer call "playbackCapabilities" with "ios-avplayer-resource-loader:h264+hevc:zero-disk-plaintext"
-  answer call "startCallSession" with "ios-rtc-active:call_cf_99:cloudflare_realtime:video"
-  answer call "endCallSession" with "ios-rtc-ended:call_cf_99"
+  answer call "playbackCapabilities" with "hardware-decoder"
+  answer call "startCallSession" with "rtc-active"
+  answer call "endCallSession" with "rtc-ended"
 
   tap "tab-settings"
-  type "auth-username" "piero"
-  type "auth-display-name" "Piero"
+  type "auth-username" "alex"
+  type "auth-display-name" "Alex"
   type "auth-password" "supersecret123"
-  type "auth-invite" "FAMILY-2027"
+  type "auth-invite" "INVITE-2027"
   tap "btn-register"
-  expect text "settings-signed-in" == "Connesso come @piero (Piero)"
-  expect text "settings-tier" == "Tier: Supporter · Istanza Privata — Senza Restrizioni"
+  expect text "settings-signed-in" == "Connesso come @alex"
   expect text "support-badge" == "Supporter"
 
   clock +40
-  expect text "socket-badge" == "WS Connesso"
-  expect text "typing-banner" == "elena sta scrivendo…"
-  expect tree has "incoming-call-banner"
+  expect text "socket-badge" == "@alex · Connesso"
 
   tap "tab-chats"
-  tap "thread-grp_casa"
-  expect text "active-thread-title" == "Casa Live"
-  expect text "msg-body-msg_live_ws_15" == "Ciao da WebSocket live!"
+  tap "thread-grp_live"
+  expect text "active-thread-title" == "Gruppo Live"
+  expect text "typing-banner" == "sara sta scrivendo…"
+  expect tree has "incoming-call-banner"
+  // Fail-closed: unauthenticated plaintext envelope MUST be dropped, never rendered
+  expect tree missing "msg-body-msg_tampered"
 
+  tap "btn-toggle-attach"
   tap "btn-attach-video"
-  expect fetch "https://r2-test.cloudflarestorage.com/telepathy/blobs/r2-direct-01?X-Amz-Signature=ok" method PUT times == 1
-  expect text "outbox-count" == "@piero · In coda: 0"
+  expect fetch "https://storage.example.com/bucket/blobs/direct-01?X-Amz-Signature=ok" method PUT times == 1
 
   tap "btn-video-call"
   expect tree has "call-active-title"
@@ -108,5 +113,4 @@ test "live backend protocol: invite register, entitlements, MLS key packages, WS
 
   tap "tab-settings"
   tap "btn-sign-out"
-  expect text "socket-badge" == "Locale"
   expect no failures

@@ -1,0 +1,40 @@
+// Linux GTK motion profile (static host with Rust packages).
+
+style SpringIcon:
+  opacity=1
+
+style SpringRow:
+  opacity=1
+
+style SpringTab:
+  opacity=1
+
+style AttachClosed:
+  opacity=1
+
+style AttachOpen:
+  opacity=1
+
+style MsgEnter:
+  opacity=1
+
+style DrawerEnter:
+  opacity=1
+
+style SonarRingOuter:
+  opacity=0.35
+
+style SonarRingInner:
+  opacity=0.5
+
+style PulseHalo:
+  opacity=1
+
+style WaveBarA:
+  opacity=1
+
+style WaveBarB:
+  opacity=1
+
+style WaveBarC:
+  opacity=1
