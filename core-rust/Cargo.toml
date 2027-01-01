@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/telepathy-protocol",
+    "crates/telepathy-entitlements",
+    "crates/telepathy-crypto",
+    "crates/telepathy-storage",
+    "crates/telepathy-sync",
+    "crates/telepathy-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/palexis246/Telepathy"
+authors = ["Piero Tupone <98875360+palexis246@users.noreply.github.com>"]
+
+[workspace.dependencies]
+base64 = "0.22"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["alloc"] }
+hex = "0.4"
+hkdf = "0.12"
+openmls = "0.10"
+openmls_basic_credential = "0.7"
+openmls_rust_crypto = "0.7"
+openmls_traits = "0.7"
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tls_codec = "0.5"
+zeroize = { version = "1.8", features = ["derive"] }

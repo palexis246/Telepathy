@@ -1,0 +1,22 @@
+[package]
+name = "telepathy-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["sqlcipher"]
+sqlcipher = ["dep:rusqlite"]
+
+[dependencies]
+chacha20poly1305.workspace = true
+hex.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+telepathy-protocol = { path = "../telepathy-protocol" }
+thiserror.workspace = true
+zeroize.workspace = true

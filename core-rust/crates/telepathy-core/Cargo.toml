@@ -1,0 +1,23 @@
+[package]
+name = "telepathy-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["native"]
+native = ["telepathy-crypto/mls-native", "telepathy-storage/sqlcipher"]
+wasm = []
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+telepathy-crypto = { path = "../telepathy-crypto", default-features = false }
+telepathy-entitlements = { path = "../telepathy-entitlements" }
+telepathy-protocol = { path = "../telepathy-protocol" }
+telepathy-storage = { path = "../telepathy-storage", default-features = false }
+telepathy-sync = { path = "../telepathy-sync" }
+thiserror.workspace = true
