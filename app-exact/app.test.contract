@@ -11,24 +11,24 @@ test "offline-first compose, encrypted SQLCipher persistence across reload, sync
   expect text "app-title" == "Telepathy"
   expect text "e2ee-badge" == "E2EE · MLS"
   expect text "active-thread-title" == "Famiglia"
-  expect text "outbox-count" == "Locale · In coda: 0"
+  expect text "outbox-count" == "In coda: 0"
 
   tap "toggle-offline"
   expect text "network-badge" == "Offline"
 
   type "composer-input" "Messaggio scritto offline in aereo"
   tap "btn-send"
-  expect text "outbox-count" == "Locale · In coda: 1"
+  expect text "outbox-count" == "In coda: 1"
 
   reload
-  expect text "outbox-count" == "Locale · In coda: 1"
+  expect text "outbox-count" == "In coda: 1"
 
   type "search-input" "aereo"
   expect text "active-thread-title" == "Famiglia"
   type "search-input" ""
 
   tap "sync-now"
-  expect text "outbox-count" == "Locale · In coda: 0"
+  expect text "outbox-count" == "In coda: 0"
 
   tap "video-play-msg_seed_2"
   expect tree has "video-player-status"

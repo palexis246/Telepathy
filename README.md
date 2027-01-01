@@ -65,8 +65,10 @@ See [infra/DEPLOYMENT.md](infra/DEPLOYMENT.md) for full Apple Silicon Mac mini, 
 cd app-exact
 exact check web && exact check ios && exact check macos && exact check android && exact check linux && exact check windows
 exact test
-exact dev web
+exact dev web --release
 ```
+
+> Use `--release` for local Web preview so the compiled WebAssembly module (~650 KB) stays well below Chromium's 8 MB synchronous instantiation limit on the main thread.
 
 ## Security & Secret Hygiene
 

@@ -11,9 +11,11 @@ export async function prepareEncryptedStream({ objectKey, totalSegments, duratio
 }
 
 export async function seekSegment({ objectKey, segmentIndex }) {
-  const entry = activeStreams.get(objectKey) || { segments: 1 };
-  const clamped = Math.max(0, Math.min(Math.floor(segmentIndex), entry.segments - 1));
-  return `web-mse-seek:${objectKey}:seg=${clamped}/${entry.segments}`;
+  const requested = Math.max(0, Math.floor(segmentIndex));
+  const entry = activeStreams.get(objectKey);
+  const total = entry ? entry.segments : Math.max(1, requested + 1);
+  const clamped = Math.min(requested, total - 1);
+  return `web-mse-seek:${objectKey}:seg=${clamped}/${total}`;
 }
 
 export async function playbackCapabilities() {

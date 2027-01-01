@@ -114,13 +114,13 @@ component Telepathy:
   mutation callActionOut as shape string refreshes call, status
   mutation settingsOut as shape string refreshes settings, status
 
-  mutation nativeMediaPrepare as shape string then captureMediaStatus
-  mutation nativeMediaSeek as shape string then captureMediaStatus
-  mutation nativeMediaCaps as shape string then captureMediaStatus
-  mutation nativeRtcStart as shape string then captureRtcStatus
-  mutation nativeRtcRotate as shape string then captureRtcStatus
-  mutation nativeRtcControls as shape string then captureRtcStatus
-  mutation nativeRtcEnd as shape string then captureRtcStatus
+  mutation nativeMediaPrepare as shape string then captureMediaPrepare
+  mutation nativeMediaSeek as shape string then captureMediaSeek
+  mutation nativeMediaCaps as shape string then captureMediaCaps
+  mutation nativeRtcStart as shape string then captureRtcStart
+  mutation nativeRtcRotate as shape string then captureRtcRotate
+  mutation nativeRtcControls as shape string then captureRtcControls
+  mutation nativeRtcEnd as shape string then captureRtcEnd
 
   derive currentThread = threads.slice(0, 200).find(t => t.id == selectedThreadId) ?? ThreadRow(
     id="thr_family",
@@ -299,17 +299,32 @@ component Telepathy:
   action doToggleDonationsPreview:
     send settingsOut = setDonationFlagOverride(!settings.enableExternalDonations)
 
-  action captureMediaStatus:
-    playerInfo = nativeMediaSeek ?? nativeMediaPrepare ?? nativeMediaCaps ?? playerInfo
+  action captureMediaPrepare:
+    playerInfo = nativeMediaPrepare ?? playerInfo
 
-  action captureRtcStatus:
-    rtcInfo = nativeRtcEnd ?? nativeRtcRotate ?? nativeRtcControls ?? nativeRtcStart ?? rtcInfo
+  action captureMediaSeek:
+    playerInfo = nativeMediaSeek ?? playerInfo
+
+  action captureMediaCaps:
+    playerInfo = nativeMediaCaps ?? playerInfo
+
+  action captureRtcStart:
+    rtcInfo = nativeRtcStart ?? rtcInfo
+
+  action captureRtcRotate:
+    rtcInfo = nativeRtcRotate ?? rtcInfo
+
+  action captureRtcControls:
+    rtcInfo = nativeRtcControls ?? rtcInfo
+
+  action captureRtcEnd:
+    rtcInfo = nativeRtcEnd ?? rtcInfo
 
   view:
     column width="100%" height="100%" padding=12 gap=10 box-sizing="border-box" background-color="light-dark(#f4f6f9, #10131a)":
       head title="Telepathy"
 
-      row align-items="center" gap=8 flex-shrink=0 width="100%" max-width=1120 align-self="center":
+      row align-items="center" flex-wrap="wrap" gap=8 flex-shrink=0 width="100%" max-width=1120 align-self="center":
         text "Telepathy" font-size="max(20px, 1.25rem)"
           font-weight=700
           color="light-dark(#0f172a, #f1f5f9)"
@@ -335,10 +350,11 @@ component Telepathy:
           background-color="light-dark(#e2e8f0, #1e293b)"
           color="light-dark(#334155, #cbd5e1)"
           testId="socket-badge"
-        text `${status.signedInUser} · In coda: ${status.pendingOutbox}` font-size="max(12px, 0.75rem)"
+        text (status.signedInUser == "Locale" ? `In coda: ${status.pendingOutbox}` : `${status.signedInUser} · In coda: ${status.pendingOutbox}`) font-size="max(12px, 0.75rem)"
           font-weight=600
           color="light-dark(#475569, #cbd5e1)"
           flex=1
+          min-width="5rem"
           testId="outbox-count"
         button (status.offlineMode ? "Torna online" : "Simula offline") press=doToggleOffline
           testId="toggle-offline"
@@ -462,7 +478,7 @@ component Telepathy:
 
       if activeTab == "chats":
         column flex=1 min-height=0 gap=8 width="100%" max-width=1120 align-self="center":
-          row gap=8 align-items="center" flex-shrink=0:
+          row gap=8 align-items="center" flex-wrap="wrap" flex-shrink=0:
             input value=searchQuery
               input=editSearch
               inputmode="search"
@@ -472,8 +488,11 @@ component Telepathy:
               padding-left=10
               padding-right=10
               border-radius=8
-              flex=1
-              min-width=0
+              border="1px solid light-dark(#cbd5e1, #334155)"
+              background-color="light-dark(#ffffff, #0f172a)"
+              color="light-dark(#0f172a, #f8fafc)"
+              flex=2
+              min-width="11rem"
               testId="search-input"
             input value=newGroupTitle
               input=editNewGroup
@@ -483,7 +502,11 @@ component Telepathy:
               padding-left=10
               padding-right=10
               border-radius=8
-              width="11rem"
+              border="1px solid light-dark(#cbd5e1, #334155)"
+              background-color="light-dark(#ffffff, #0f172a)"
+              color="light-dark(#0f172a, #f8fafc)"
+              flex=1
+              min-width="9rem"
               testId="new-group-input"
             button "+ Gruppo" press=doCreateGroup
               disabled=pending(groupOut)
@@ -503,12 +526,14 @@ component Telepathy:
               color="light-dark(#64748b, #94a3b8)"
               testId="vault-backend"
 
-          row gap=6 flex-shrink=0:
-            for th in threads key=th.id:
+          row gap=6 flex-wrap="wrap" flex-shrink=0:
+            for th in threads.slice(0, 5) key=th.id:
               button `${th.title} (Ep.${th.mlsEpoch})` press=selectThread(th.id)
                 testId=`thread-${th.id}`
                 flex=1
+                min-width="6.5rem"
                 min-height=34
+                padding="0 8px"
                 appearance="none"
                 display="flex"
                 align-items="center"
@@ -519,8 +544,8 @@ component Telepathy:
                 background-color=(th.id == selectedThreadId ? "light-dark(#0f766e, #14b8a6)" : "light-dark(#ffffff, #1e293b)")
                 color=(th.id == selectedThreadId ? "light-dark(#ffffff, #042f2e)" : "light-dark(#0f172a, #e2e8f0)")
 
-          row align-items="center" gap=8 padding="8px 12px" border-radius=10 background-color="light-dark(#ffffff, #1a202c)" flex-shrink=0:
-            column flex=1 min-width=0 gap=2:
+          row align-items="center" flex-wrap="wrap" gap=8 padding="8px 12px" border-radius=10 background-color="light-dark(#ffffff, #1a202c)" flex-shrink=0:
+            column flex=1 min-width="11rem" gap=2:
               text currentThread.title font-size="max(15px, 0.9375rem)"
                 font-weight=700
                 color="light-dark(#0f172a, #f8fafc)"
@@ -556,11 +581,10 @@ component Telepathy:
               color="light-dark(#15803d, #86efac)"
 
           if status.activeVideoStatus != "":
-            row align-items="center" gap=8 padding="6px 10px" border-radius=8 background-color="light-dark(#ecfeff, #164e63)" flex-shrink=0:
+            column gap=3 padding="8px 10px" border-radius=8 background-color="light-dark(#ecfeff, #164e63)" flex-shrink=0:
               text status.activeVideoStatus font-size="max(12px, 0.75rem)"
                 font-weight=600
                 color="light-dark(#0e7490, #a5f3fc)"
-                flex=1
                 testId="video-player-status"
               if playerInfo != "":
                 text playerInfo font-size="max(11px, 0.6875rem)"
@@ -593,7 +617,7 @@ component Telepathy:
                           color="light-dark(#e2e8f0, #f1f5f9)"
                           flex=1
                           testId=`video-meta-${msg.id}`
-                      row gap=6:
+                      row gap=6 flex-wrap="wrap":
                         button "Play istantaneo" press=doPlayVideo(msg.mediaObjectKey, msg.mediaSegments, msg.mediaDurationMs)
                           testId=`video-play-${msg.id}`
                           min-height=28
@@ -654,7 +678,7 @@ component Telepathy:
                         flex=1
                         testId=`voice-wave-${msg.id}`
 
-          row gap=6 align-items="center" flex-shrink=0:
+          row gap=6 align-items="center" flex-wrap="wrap" flex-shrink=0:
             button "+ Video" press=doAttachVideo
               testId="btn-attach-video"
               min-height=36
@@ -690,8 +714,11 @@ component Telepathy:
               padding-left=10
               padding-right=10
               border-radius=8
+              border="1px solid light-dark(#cbd5e1, #334155)"
+              background-color="light-dark(#ffffff, #0f172a)"
+              color="light-dark(#0f172a, #f8fafc)"
               flex=1
-              min-width=0
+              min-width="8rem"
               testId="composer-input"
             button "Invia" press=doSendText
               disabled=pending(sendOut)
@@ -730,10 +757,11 @@ component Telepathy:
                   text rtcInfo font-size="max(11px, 0.6875rem)"
                     color="light-dark(#94a3b8, #cbd5e1)"
                     testId="native-rtc-status"
-                row gap=8:
+                row gap=8 flex-wrap="wrap":
                   button (call.muted ? "Riattiva microfono" : "Silenzia") press=doToggleMute
                     testId="call-btn-mute"
                     flex=1
+                    min-width="8.5rem"
                     min-height=36
                     appearance="none"
                     display="flex"
@@ -747,6 +775,7 @@ component Telepathy:
                   button (call.cameraOn ? "Spegni video" : "Attiva video") press=doToggleCamera
                     testId="call-btn-cam"
                     flex=1
+                    min-width="8.5rem"
                     min-height=36
                     appearance="none"
                     display="flex"
@@ -760,6 +789,7 @@ component Telepathy:
                   button "Ruota chiave SFrame" press=doRotateSFrame
                     testId="call-btn-ratchet"
                     flex=1
+                    min-width="8.5rem"
                     min-height=36
                     appearance="none"
                     display="flex"
@@ -773,6 +803,7 @@ component Telepathy:
                   button "Termina" press=doEndCall
                     testId="call-btn-end"
                     flex=1
+                    min-width="8.5rem"
                     min-height=36
                     appearance="none"
                     display="flex"
@@ -791,10 +822,11 @@ component Telepathy:
                   testId="calls-idle-title"
                 text "Signaling tramite Mac mini dietro Tailscale Funnel; media relay blind via Cloudflare Realtime SFU/TURN con chiavi SFrame derivate dall'epoca OpenMLS." font-size="max(13px, 0.8125rem)"
                   color="light-dark(#475569, #94a3b8)"
-                row gap=8:
+                row gap=8 flex-wrap="wrap":
                   button `Avvia chiamata audio (${currentThread.title})` press=doStartAudioCall
                     testId="calls-start-audio"
                     flex=1
+                    min-width="11rem"
                     min-height=38
                     appearance="none"
                     display="flex"
@@ -808,6 +840,7 @@ component Telepathy:
                   button `Avvia videochiamata (${currentThread.title})` press=doStartVideoCall
                     testId="calls-start-video"
                     flex=1
+                    min-width="11rem"
                     min-height=38
                     appearance="none"
                     display="flex"
@@ -855,7 +888,7 @@ component Telepathy:
                     color="light-dark(#b91c1c, #fca5a5)"
               else:
                 column gap=6:
-                  row gap=8:
+                  row gap=8 flex-wrap="wrap":
                     input value=serverInput
                       input=editServer
                       placeholder="https://<node>.<tailnet>.ts.net"
@@ -864,8 +897,11 @@ component Telepathy:
                       padding-left=10
                       padding-right=10
                       border-radius=8
+                      border="1px solid light-dark(#cbd5e1, #334155)"
+                      background-color="light-dark(#ffffff, #0f172a)"
+                      color="light-dark(#0f172a, #f8fafc)"
                       flex=1
-                      min-width=0
+                      min-width="11rem"
                       testId="settings-server-input"
                     button "Salva URL" press=doSaveServer
                       testId="settings-save-server"
@@ -880,7 +916,7 @@ component Telepathy:
                       border-radius=8
                       background-color="light-dark(#e2e8f0, #334155)"
                       color="light-dark(#0f172a, #f8fafc)"
-                  row gap=8:
+                  row gap=8 flex-wrap="wrap":
                     input value=authUsername
                       input=editAuthUser
                       placeholder="Username"
@@ -889,8 +925,11 @@ component Telepathy:
                       padding-left=10
                       padding-right=10
                       border-radius=8
+                      border="1px solid light-dark(#cbd5e1, #334155)"
+                      background-color="light-dark(#ffffff, #0f172a)"
+                      color="light-dark(#0f172a, #f8fafc)"
                       flex=1
-                      min-width=0
+                      min-width="10rem"
                       testId="auth-username"
                     input value=authDisplayName
                       input=editAuthDisplay
@@ -900,10 +939,13 @@ component Telepathy:
                       padding-left=10
                       padding-right=10
                       border-radius=8
+                      border="1px solid light-dark(#cbd5e1, #334155)"
+                      background-color="light-dark(#ffffff, #0f172a)"
+                      color="light-dark(#0f172a, #f8fafc)"
                       flex=1
-                      min-width=0
+                      min-width="10rem"
                       testId="auth-display-name"
-                  row gap=8:
+                  row gap=8 flex-wrap="wrap":
                     input type="password"
                       value=authPassword
                       input=editAuthPass
@@ -913,8 +955,11 @@ component Telepathy:
                       padding-left=10
                       padding-right=10
                       border-radius=8
+                      border="1px solid light-dark(#cbd5e1, #334155)"
+                      background-color="light-dark(#ffffff, #0f172a)"
+                      color="light-dark(#0f172a, #f8fafc)"
                       flex=1
-                      min-width=0
+                      min-width="10rem"
                       testId="auth-password"
                     input value=authInviteCode
                       input=editAuthInvite
@@ -924,14 +969,18 @@ component Telepathy:
                       padding-left=10
                       padding-right=10
                       border-radius=8
+                      border="1px solid light-dark(#cbd5e1, #334155)"
+                      background-color="light-dark(#ffffff, #0f172a)"
+                      color="light-dark(#0f172a, #f8fafc)"
                       flex=1
-                      min-width=0
+                      min-width="10rem"
                       testId="auth-invite"
-                  row gap=8:
+                  row gap=8 flex-wrap="wrap":
                     button "Registra con invito" press=doRegister
                       disabled=pending(authOut)
                       testId="btn-register"
                       flex=1
+                      min-width="10rem"
                       min-height=36
                       appearance="none"
                       display="flex"
@@ -946,6 +995,7 @@ component Telepathy:
                       disabled=pending(authOut)
                       testId="btn-login"
                       flex=1
+                      min-width="10rem"
                       min-height=36
                       appearance="none"
                       display="flex"
@@ -1002,7 +1052,7 @@ component Telepathy:
                     testId="support-badge"
                 text "Telepathy è gratuito e senza restrizioni nelle istanze private. Se apprezzi privacy E2EE, architettura offline-first e video istantaneo, puoi sostenere lo sviluppo su GitHub Sponsors." font-size="max(13px, 0.8125rem)"
                   color="light-dark(#475569, #cbd5e1)"
-                row gap=8 align-items="center":
+                row gap=8 align-items="center" flex-wrap="wrap":
                   link "Sostieni su GitHub Sponsors" href="https://github.com/sponsors/palexis246"
                     testId="support-external-link"
                   button "Simula modalità Store (flag OFF)" press=doToggleDonationsPreview
