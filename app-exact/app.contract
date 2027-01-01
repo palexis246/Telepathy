@@ -1,4 +1,4 @@
-use prepareEncryptedStream, seekSegment, playbackCapabilities from "local/media-player"
+use prepareEncryptedStream, appendDecryptedSegment, seekSegment, releaseStream, playbackCapabilities from "local/media-player"
 use startCallSession, rotateSFrameKey, setCallControls, endCallSession from "local/rtc-call"
 use { SpringIcon, SpringRow, SpringTab, AttachClosed, AttachOpen, MsgEnter, DrawerEnter, SonarRingOuter, SonarRingInner, PulseHalo, WaveBarA, WaveBarB, WaveBarC } from "./motion.contract" by platform
 
@@ -102,6 +102,8 @@ component Telepathy:
   state showServerDrawer = false
   state showSafetyDrawer = false
   state showSyncDrawer = false
+  state activeMediaKey = ""
+  state activeMediaSeg = 0
   state searchQuery = ""
   state draft = ""
   state newGroupTitle = ""
@@ -124,14 +126,16 @@ component Telepathy:
   mutation syncOut as shape string refreshes status, threads, messages
   mutation offlineOut as shape string refreshes status, threads, messages
   mutation videoOut as shape string refreshes status, threads, messages
-  mutation seekOut as shape string refreshes status
+  mutation seekOut as shape string refreshes status then feedNativeSegment
   mutation voiceOut as shape string refreshes status, threads, messages
   mutation voicePlayOut as shape string refreshes status
   mutation callActionOut as shape string refreshes call, status
   mutation settingsOut as shape string refreshes settings, status
 
   mutation nativeMediaPrepare as shape string
+  mutation nativeMediaAppend as shape string
   mutation nativeMediaSeek as shape string
+  mutation nativeMediaRelease as shape string
   mutation nativeMediaCaps as shape string
   mutation nativeRtcStart as shape string
   mutation nativeRtcRotate as shape string
@@ -296,6 +300,8 @@ component Telepathy:
     send nativeMediaCaps = playbackCapabilities()
 
   action doPlayVideo(objectKey: string, totalSegments: number, durationMs: number):
+    activeMediaKey = objectKey
+    activeMediaSeg = 0
     send seekOut = seekVideoSegment(objectKey, 0)
     send nativeMediaPrepare = prepareEncryptedStream(
       objectKey=objectKey,
@@ -304,8 +310,24 @@ component Telepathy:
     )
 
   action doSeekVideo(objectKey: string, segIdx: number):
+    activeMediaKey = objectKey
+    activeMediaSeg = segIdx
     send seekOut = seekVideoSegment(objectKey, segIdx)
     send nativeMediaSeek = seekSegment(objectKey=objectKey, segmentIndex=segIdx)
+
+  action feedNativeSegment:
+    match seekOut:
+      some(bytesB64):
+        if bytesB64 != "":
+          send nativeMediaAppend = appendDecryptedSegment(
+            objectKey=activeMediaKey,
+            segmentIndex=activeMediaSeg,
+            bytesB64=bytesB64,
+          )
+        else:
+          send nativeMediaRelease = releaseStream(objectKey=activeMediaKey)
+      none:
+        activeMediaKey = activeMediaKey
 
   action doSendVoice:
     showAttachTray = false

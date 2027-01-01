@@ -2,7 +2,9 @@ test "consumer UX: offline-first persistence across reload, encrypted video seek
   size 1200x820
   answer fetch "http://127.0.0.1:8080/v1/mls/groups/thr_home/messages" method POST with 200 {"message_id":"msg_1","server_seq":10,"deduplicated":false}
   answer call "prepareEncryptedStream" with "ready:blobs/sample-clip"
+  answer call "appendDecryptedSegment" with "appended:blobs/sample-clip:0"
   answer call "seekSegment" with "seek:blobs/sample-clip:2"
+  answer call "releaseStream" with "released:blobs/sample-clip"
   answer call "playbackCapabilities" with "hardware-decoder"
   answer call "startCallSession" with "rtc-active"
   answer call "setCallControls" with "rtc-controls"

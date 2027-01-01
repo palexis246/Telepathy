@@ -1816,8 +1816,12 @@ impl TelepathyApp {
             (manifest, seg_resp.body)
         };
 
-        let _decrypted = decrypt_media_segment(&manifest, idx, &slice)
+        let decrypted = decrypt_media_segment(&manifest, idx, &slice)
             .map_err(|_| err("E_DECRYPT", "Verifica integrità video fallita."))?;
+        let decrypted_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            &decrypted,
+        );
 
         let mut guard = self.inner.borrow_mut();
         let r = guard.as_mut().unwrap();
@@ -1825,11 +1829,11 @@ impl TelepathyApp {
             // Tapping play while already at start toggles pause cleanly
             r.playing_video_key.clear();
             r.playing_video_segment = 0;
-            return Ok("paused".into());
+            return Ok(String::new());
         }
         r.playing_video_key = object_key;
         r.playing_video_segment = idx;
-        Ok(format!("playing:{idx}"))
+        Ok(decrypted_b64)
     }
 
     async fn send_voice_note(&self, thread_id: String) -> Result<String, Error> {

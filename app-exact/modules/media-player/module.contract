@@ -1,4 +1,6 @@
 module:
   async prepareEncryptedStream(objectKey: string, totalSegments: number, durationMs: number) -> string
+  async appendDecryptedSegment(objectKey: string, segmentIndex: number, bytesB64: string) -> string
   async seekSegment(objectKey: string, segmentIndex: number) -> string
+  async releaseStream(objectKey: string) -> string
   async playbackCapabilities() -> string
